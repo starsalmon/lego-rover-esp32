@@ -167,6 +167,7 @@ rcl_publisher_t tof_l8_grid_pub;
 std_msgs__msg__UInt16MultiArray tof_l8_grid_msg;
 uint16_t tof_l8_grid_data[64];
 rcl_publisher_t tof_status_pub;
+// /rover/tof/rear_sectors — see lidar_rear_sectors.h (port-aft / aft / starboard-aft).
 rcl_publisher_t rear_sectors_pub;
 std_msgs__msg__Float32MultiArray rear_sectors_msg;
 float rear_sectors_data[3];
