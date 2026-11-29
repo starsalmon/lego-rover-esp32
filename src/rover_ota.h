@@ -12,7 +12,7 @@ enum class OtaState : uint8_t {
 class RoverOta {
  public:
   void begin(const char *hostname);
-  /** WiFi already connected elsewhere (e.g. micro-ROS WiFi transport) ? skip WiFi.begin(). */
+  /** WiFi already connected elsewhere (e.g. micro-ROS WiFi transport) - skip WiFi.begin(). */
   void beginConnected(const char *hostname);
   void tick();
   bool ready() const { return _state == OtaState::kReady; }

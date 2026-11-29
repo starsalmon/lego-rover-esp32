@@ -22,7 +22,7 @@ void RoverOta::_start_ota() {
   const bool rebind = _ota_started;
   if (!_ota_configured) {
     ArduinoOTA.setHostname(_hostname);
-    // Optional upload password ? set ROVER_OTA_PASS in platformio_private.ini
+    // Optional upload password - set ROVER_OTA_PASS in platformio_private.ini
 #if defined(ROVER_OTA_PASS)
     ArduinoOTA.setPassword(ROVER_OTA_PASS);
 #endif
@@ -33,7 +33,7 @@ void RoverOta::_start_ota() {
     });
     ArduinoOTA.onEnd([this]() {
       _ota_busy = false;
-      Serial.println("OTA end ? rebooting");
+      Serial.println("OTA end - rebooting");
     });
     ArduinoOTA.onError([this](ota_error_t err) {
       _ota_busy = false;
@@ -54,7 +54,7 @@ void RoverOta::_start_ota() {
 
   WiFi.localIP().toString().toCharArray(_ip, sizeof(_ip));
   _state = OtaState::kReady;
-  Serial.printf("OTA %s ? http://%s.local  IP %s\n", rebind ? "rebound" : "ready", _hostname, _ip);
+  Serial.printf("OTA %s - http://%s.local  IP %s\n", rebind ? "rebound" : "ready", _hostname, _ip);
 }
 
 void RoverOta::begin(const char *hostname) {
@@ -114,7 +114,7 @@ void RoverOta::tick() {
       (millis() - _connect_t0 > WIFI_CONNECT_MS)) {
     // Keep waiting. A hard kFailed used to block OTA for the rest of the boot
     // if Wi-Fi came up after 30 s.
-    Serial.println("OTA: WiFi not up yet ? will bind when it is");
+    Serial.println("OTA: WiFi not up yet - will bind when it is");
     _connect_t0 = millis();  // retry message at most every 30 s
   }
 }
