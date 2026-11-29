@@ -115,6 +115,7 @@ pio run -e aicam_rover_cam_ota -t upload
 ```
 
 Wi-Fi: `platformio_private.ini` (gitignored).
+ArduinoOTA rebinds the TCP 3232 listener after a Wi-Fi reconnect (ArduinoOTA.end/begin), so OTA comes back after an ASSOC_LEAVE or similar drop. `handle()` runs only while Wi-Fi is up.
 
 ## Related
 

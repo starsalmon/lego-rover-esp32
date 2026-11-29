@@ -17,36 +17,44 @@ constexpr uint32_t WIFI_CONNECT_MS = 30000;
 }  // namespace
 
 void RoverOta::_start_ota() {
-  if (_ota_started) return;
+  // Rebind on every successful association. ArduinoOTA.begin only on the first
+  // connect left TCP 3232 dead after ASSOC_LEAVE (same fix as jazz 5ad1904).
+  const bool rebind = _ota_started;
+  if (!_ota_configured) {
+    ArduinoOTA.setHostname(_hostname);
+    // Optional upload password ? set ROVER_OTA_PASS in platformio_private.ini
+#if defined(ROVER_OTA_PASS)
+    ArduinoOTA.setPassword(ROVER_OTA_PASS);
+#endif
+    ArduinoOTA.onStart([this]() {
+      _ota_busy = true;
+      WiFi.setSleep(WIFI_PS_NONE);
+      Serial.println("OTA start");
+    });
+    ArduinoOTA.onEnd([this]() {
+      _ota_busy = false;
+      Serial.println("OTA end ? rebooting");
+    });
+    ArduinoOTA.onError([this](ota_error_t err) {
+      _ota_busy = false;
+      Serial.printf("OTA err %u\n", err);
+    });
+    _ota_configured = true;
+  } else {
+    ArduinoOTA.end();
+  }
+  ArduinoOTA.begin();
   _ota_started = true;
 
-  ArduinoOTA.setHostname(_hostname);
-  // Optional upload password — set ROVER_OTA_PASS in platformio_private.ini
-#if defined(ROVER_OTA_PASS)
-  ArduinoOTA.setPassword(ROVER_OTA_PASS);
-#endif
-  ArduinoOTA.onStart([this]() {
-    _ota_busy = true;
-    WiFi.setSleep(WIFI_PS_NONE);
-    Serial.println("OTA start");
-  });
-  ArduinoOTA.onEnd([this]() {
-    _ota_busy = false;
-    Serial.println("OTA end — rebooting");
-  });
-  ArduinoOTA.onError([this](ota_error_t err) {
-    _ota_busy = false;
-    Serial.printf("OTA err %u\n", err);
-  });
-  ArduinoOTA.begin();
-
-  if (MDNS.begin(_hostname)) {
-    MDNS.addService("arduino", "tcp", 3232);
+  if (!rebind) {
+    if (MDNS.begin(_hostname)) {
+      MDNS.addService("arduino", "tcp", 3232);
+    }
   }
 
   WiFi.localIP().toString().toCharArray(_ip, sizeof(_ip));
   _state = OtaState::kReady;
-  Serial.printf("OTA ready — http://%s.local  IP %s\n", _hostname, _ip);
+  Serial.printf("OTA %s ? http://%s.local  IP %s\n", rebind ? "rebound" : "ready", _hostname, _ip);
 }
 
 void RoverOta::begin(const char *hostname) {
@@ -56,6 +64,7 @@ void RoverOta::begin(const char *hostname) {
   _state = OtaState::kConnecting;
   _connect_t0 = millis();
   _ip[0] = '\0';
+  _wifi_up = false;
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -71,28 +80,42 @@ void RoverOta::beginConnected(const char *hostname) {
   _state = OtaState::kConnecting;
   _connect_t0 = millis();
   _ip[0] = '\0';
+  // Force the next tick() to bind or rebind, even if Wi-Fi is already up.
+  // T-Display calls begin() then later beginConnected() after micro-ROS
+  // transport may have torn the first association down.
+  _wifi_up = false;
 }
 
 void RoverOta::tick() {
-  if (_state == OtaState::kDisabled || _state == OtaState::kFailed) {
+  if (_state == OtaState::kDisabled) {
     return;
   }
 
-  if (_state == OtaState::kConnecting) {
-    if (WiFi.status() == WL_CONNECTED) {
+  const bool wifi_up = (WiFi.status() == WL_CONNECTED);
+  if (wifi_up) {
+    if (!_wifi_up) {
       WiFi.setSleep(WIFI_PS_NONE);
       _start_ota();
-      return;
+      _wifi_up = true;
     }
-    if (millis() - _connect_t0 > WIFI_CONNECT_MS) {
-      _state = OtaState::kFailed;
-      Serial.println("OTA: WiFi connect failed — USB flash only");
+    if (_ota_started) {
+      ArduinoOTA.handle();
     }
     return;
   }
 
-  if (_state == OtaState::kReady) {
-    ArduinoOTA.handle();
+  if (_wifi_up) {
+    _wifi_up = false;
+    if (_state == OtaState::kReady) {
+      _state = OtaState::kConnecting;
+    }
+  }
+  if (_state == OtaState::kConnecting && !_ota_started && _connect_t0 &&
+      (millis() - _connect_t0 > WIFI_CONNECT_MS)) {
+    // Keep waiting. A hard kFailed used to block OTA for the rest of the boot
+    // if Wi-Fi came up after 30 s.
+    Serial.println("OTA: WiFi not up yet ? will bind when it is");
+    _connect_t0 = millis();  // retry message at most every 30 s
   }
 }
 
