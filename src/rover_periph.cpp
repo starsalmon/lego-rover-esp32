@@ -205,23 +205,14 @@ void RoverPeriph::note_l8_cols(uint32_t now_ms, const float* cols, uint8_t n) {
   }
 }
 
-// Rear sonar on the pan servo. Assumption: servo 90° (logical centre) points
-// straight back (ring 180°); higher servo angles swing the sonar toward the
-// robot's left, so ring bearing = 270 - servo_deg (0=fwd, 90=left, 180=rear).
-// Readings go to the nearest rear LED (135/180/225; cut-offs at 157.5/202.5);
-// bearings outside 112.5-247.5 aren't painted (they'd be the side LEDs).
-// Servo inactive/unknown → 180° LED only.
-// Each painted LED holds 0.5 s, then fades out over 1 s.
-void RoverPeriph::note_rear_sonar(uint32_t now_ms, float m, float servo_deg) {
-  if (m <= 0.02f) return;  // no reading: let the LED fade out
-  int idx = 1;
-  if (servo_deg >= 0.0f) {
-    const float bearing = 270.0f - servo_deg;
-    if (bearing < 112.5f || bearing > 247.5f) return;
-    idx = bearing < 157.5f ? 0 : (bearing <= 202.5f ? 1 : 2);
+void RoverPeriph::note_rear_sectors(uint32_t now_ms, float m135, float m180, float m225) {
+  const float m[3] = {m135, m180, m225};
+  for (uint8_t i = 0; i < 3; i++) {
+    if (m[i] > 0.02f) {
+      _rear_bin[i] = sonar_m_to_cm(m[i]);
+      _rear_ms[i] = now_ms ? now_ms : 1;
+    }
   }
-  _rear_bin[idx] = sonar_m_to_cm(m);
-  _rear_ms[idx] = now_ms ? now_ms : 1;
 }
 
 void RoverPeriph::paint_rear(uint32_t now_ms, uint8_t* frame) {

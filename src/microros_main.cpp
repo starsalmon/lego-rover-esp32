@@ -131,7 +131,7 @@ static rcl_subscription_t heartbeat_sub;
 #if defined(ROVER_DRIVE_ONLY) && defined(ROVER_PERIPH)
 // Ring distance colours from the Pro S3 ToF topics (drive board has no local ToF).
 #define RING_REMOTE_TOF 1
-static rcl_subscription_t ring_l8_sub, ring_tl_sub, ring_tr_sub;
+static rcl_subscription_t ring_l8_sub, ring_tl_sub, ring_tr_sub, ring_rear_sub;
 static std_msgs__msg__Float32MultiArray ring_l8_msg;
 static float ring_l8_buf[8];
 static std_msgs__msg__MultiArrayDimension ring_l8_dim_buf[1];
@@ -144,7 +144,8 @@ static float ring_l8_prev[8] = {};
 static volatile uint32_t ring_l8_change_ms = 0;
 static volatile float ring_side_l = -1.0f, ring_side_r = -1.0f;
 static volatile bool ring_side_pending = false;
-static float ring_sonar_m = -1.0f, ring_servo_deg = -1.0f;
+static float ring_rear_m[3] = {-1.0f, -1.0f, -1.0f};
+static uint32_t ring_rear_ms = 0;
 static uint32_t ring_status_ms = 0;
 static volatile bool ring_status_pending = false;
 static std_msgs__msg__Float32MultiArray ring_status_msg;
@@ -155,7 +156,7 @@ static float ring_l8_frames = 0;
 static uint32_t ring_tl_last_ms = 0, ring_tr_last_ms = 0;
 static bool ring_tl_valid = false, ring_tr_valid = false;
 static bool ring_health_flags = false;
-static bool ring_sonar_dev_ok = false, ring_l8_dev_ok = false;
+static bool ring_lidar_dev_ok = false, ring_l8_dev_ok = false;
 static bool ring_tl_dev_ok = false, ring_tr_dev_ok = false;
 #endif
 #if defined(ROVER_SONAR)
@@ -550,17 +551,15 @@ void on_cmd(const void *msgin);
 #ifdef ROVER_TDISPLAY_S3
 void on_servo_angle(const void *msgin) {
 #if defined(RING_REMOTE_TOF)
-  // Drive-only: this sub carries the Pro S3 rover/tof/status [sonar_m, servo_deg, pca_ok].
+  // Drive-only: Pro S3 /rover/tof/status (pca_ok + device health flags).
   const auto *m = static_cast<const std_msgs__msg__Float32MultiArray *>(msgin);
-  if (m->data.size >= 2) {
-    ring_sonar_m = m->data.data[0];
-    ring_servo_deg = (m->data.size >= 3 && m->data.data[2] < 0.5f) ? -1.0f : m->data.data[1];
+  if (m->data.size >= 3) {
     ring_status_ms = millis();
     ring_status_pending = true;
-    if (m->data.size >= 3) ring_pca_ok = m->data.data[2] >= 0.5f;
+    ring_pca_ok = m->data.data[2] >= 0.5f;
     if (m->data.size >= 7) ring_l8_frames = m->data.data[6];
     if (m->data.size >= 15) {
-      ring_sonar_dev_ok = m->data.data[11] >= 0.5f;
+      ring_lidar_dev_ok = m->data.data[11] >= 0.5f;
       ring_l8_dev_ok = m->data.data[12] >= 0.5f;
       ring_tl_dev_ok = m->data.data[13] >= 0.5f;
       ring_tr_dev_ok = m->data.data[14] >= 0.5f;
@@ -638,6 +637,15 @@ static void on_ring_tr(const void *msgin) {
   ring_tr_valid = true;
   ring_side_pending = true;
   ring_side_rx++;
+}
+static std_msgs__msg__Float32MultiArray ring_rear_msg;
+static float ring_rear_buf[3];
+static void on_ring_rear(const void *msgin) {
+  const auto *m = static_cast<const std_msgs__msg__Float32MultiArray *>(msgin);
+  for (uint8_t i = 0; i < 3; i++) {
+    ring_rear_m[i] = (m->data.size > i) ? m->data.data[i] : -1.0f;
+  }
+  ring_rear_ms = millis();
 }
 #endif
 void on_heartbeat(const void *msgin) {
@@ -1186,12 +1194,20 @@ static bool create_entities() {
     &ring_tl_sub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Range), "rover/tof/left"));
   RCCHECK(rclc_subscription_init_best_effort(
     &ring_tr_sub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Range), "rover/tof/right"));
+  RCCHECK(rclc_subscription_init_best_effort(
+    &ring_rear_sub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray),
+    "rover/tof/rear_sectors"));
+  ring_rear_msg.data.data = ring_rear_buf;
+  ring_rear_msg.data.size = 0;
+  ring_rear_msg.data.capacity = 3;
   RCCHECK(rclc_executor_add_subscription(
     &executor, &ring_l8_sub, &ring_l8_msg, &on_ring_l8, ON_NEW_DATA));
   RCCHECK(rclc_executor_add_subscription(
     &executor, &ring_tl_sub, &ring_tl_msg, &on_ring_tl, ON_NEW_DATA));
   RCCHECK(rclc_executor_add_subscription(
     &executor, &ring_tr_sub, &ring_tr_msg, &on_ring_tr, ON_NEW_DATA));
+  RCCHECK(rclc_executor_add_subscription(
+    &executor, &ring_rear_sub, &ring_rear_msg, &on_ring_rear, ON_NEW_DATA));
 #endif
 #if defined(ROVER_SONAR)
   RCCHECK(rclc_executor_add_subscription(
@@ -2727,9 +2743,8 @@ void loop() {
   }
 #endif
 #if defined(RING_REMOTE_TOF)
-  if (ring_status_pending) {
-    ring_status_pending = false;
-    rover_periph.note_rear_sonar(now, ring_sonar_m, ring_servo_deg);  // sonar is rear-facing
+  if (ring_rear_ms && (now - ring_rear_ms) < 2500) {
+    rover_periph.note_rear_sectors(now, ring_rear_m[0], ring_rear_m[1], ring_rear_m[2]);
   }
   if (ring_l8_pending) {
     ring_l8_pending = false;
@@ -2756,13 +2771,14 @@ void loop() {
     // Presence only: a recent topic or Pro S3 init flag. No-target / out of range is OK.
     const bool l8_ok = ring_health_flags ? ring_l8_dev_ok
         : ((ring_l8_last_ms && (now_beep - ring_l8_last_ms) < 3000) || ring_l8_frames > 0);
-    const bool sonar_ok = ring_health_flags ? ring_sonar_dev_ok : st_fresh;
+    const bool lidar_ok = ring_health_flags ? ring_lidar_dev_ok
+        : (ring_rear_ms && (now_beep - ring_rear_ms) < 3000);
     const bool pca_ok = st_fresh && ring_pca_ok;
     const bool tl_ok = ring_health_flags ? ring_tl_dev_ok
         : (ring_tl_valid || (ring_tl_last_ms && (now_beep - ring_tl_last_ms) < 3000));
     const bool tr_ok = ring_health_flags ? ring_tr_dev_ok
         : (ring_tr_valid || (ring_tr_last_ms && (now_beep - ring_tr_last_ms) < 3000));
-    rover_boot_beep_set_remote(st_fresh, pca_ok, sonar_ok, l8_ok, tl_ok, tr_ok, entities_ok);
+    rover_boot_beep_set_remote(st_fresh, pca_ok, lidar_ok, l8_ok, tl_ok, tr_ok, entities_ok);
 #else
     rover_boot_beep_set_remote(false, false, false, false, false, false, entities_ok);
 #endif
@@ -2855,10 +2871,7 @@ void loop() {
 #endif
 #if defined(RING_REMOTE_TOF)
   {
-    const bool st_fresh = ring_status_ms && (now - ring_status_ms) < 2000;
-    ui.sonar_enabled = true;
-    ui.sonar_range_m = st_fresh ? ring_sonar_m : -1.0f;
-    ui.sonar_pan_deg = st_fresh ? ring_servo_deg : -1.0f;
+    ui.sonar_enabled = false;
     ui.tof_enabled = true;
     ui.tof_left_ok = ring_side_l > 0.0f;
     ui.tof_right_ok = ring_side_r > 0.0f;
@@ -2888,10 +2901,6 @@ void loop() {
       ui.mode = "Mode menu";
     } else if (!ui.session_active) {
       ui.mode = "Standby";
-    } else if (ui.sonar_cal_active) {
-      ui.mode = "SONAR SCAN";
-    } else if (ui.sonar_cal_summary_until_ms > now) {
-      ui.mode = "SCAN DONE";
     } else {
       constexpr uint32_t CMD_TIMEOUT_MS = 400;
       if (millis() - last_drive_ms > CMD_TIMEOUT_MS) {

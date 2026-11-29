@@ -73,7 +73,7 @@ void collect_fails(uint32_t now_ms) {
         add(kBootBeepTofRight);
       }
       if (!g_sonar) {
-        add(kBootBeepSonar);
+        add(kBootBeepSonar);  // slot 6: rear lidar sectors (was sonar)
       }
       if (!g_pca) {
         add(kBootBeepPca);

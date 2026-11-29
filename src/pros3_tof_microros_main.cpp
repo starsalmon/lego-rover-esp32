@@ -1,5 +1,5 @@
 /**
- * Unexpected Maker Pro S3 — ToF / sonar / lidar micro-ROS agent client.
+ * Unexpected Maker Pro S3 — ToF / lidar micro-ROS agent client.
  *
  * Publishes the brain's expected topics under hostname rover-tof.local.
  * Drive / IMU / motors stay on T-Display (rover-esp.local).
@@ -59,7 +59,7 @@
 #include "rover_lidar.h"
 #include "rover_ota.h"
 #include "rover_pins_pros3.h"
-#include "ultrasonic.h"
+#include "lidar_rear_sectors.h"
 #include "wifi_roam.h"
 
 #ifndef ROVER_WIFI_SSID
@@ -112,10 +112,6 @@ bool g_side_l_ok = false;
 bool g_side_r_ok = false;
 float g_side_l_m = -1.0f;
 float g_side_r_m = -1.0f;
-
-Ultrasonic g_sonar;
-bool g_sonar_ok = false;
-float g_sonar_m = -1.0f;
 
 IrTx g_ir_tx;
 #ifndef ROVER_IR_BEACON_ON
@@ -170,9 +166,11 @@ rcl_publisher_t tof_l8_cols_pub;
 rcl_publisher_t tof_l8_grid_pub;
 std_msgs__msg__UInt16MultiArray tof_l8_grid_msg;
 uint16_t tof_l8_grid_data[64];
-rcl_publisher_t sonar_range_pub;
-// Pan servo on PCA9685 (bus_side) + status [sonar_m, servo_deg, pca_ok, ir..., l8..., sonar_ok, l8_ok, side_l_ok, side_r_ok].
 rcl_publisher_t tof_status_pub;
+rcl_publisher_t rear_sectors_pub;
+std_msgs__msg__Float32MultiArray rear_sectors_msg;
+float rear_sectors_data[3];
+// /rover/tof/status: [0..1] legacy (unused), [2] pca_ok, [11] sonar slot → lidar rear ok.
 // /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo, roams]
 rcl_publisher_t tof_wifi_pub;
 std_msgs__msg__Float32MultiArray tof_wifi_msg;
@@ -224,7 +222,6 @@ sensor_msgs__msg__Range tof_right_msg;
 sensor_msgs__msg__Range tof_front_msg;
 sensor_msgs__msg__Range tof_front_left_msg;
 sensor_msgs__msg__Range tof_front_right_msg;
-sensor_msgs__msg__Range sonar_range_msg;
 std_msgs__msg__Float32MultiArray tof_l8_cols_msg;
 float tof_l8_cols_data[8];
 std_msgs__msg__Int32 ir_detected_msg;
@@ -726,11 +723,18 @@ bool create_entities() {
       ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt16MultiArray),
       "rover/tof/l8_grid"));
   RCCHECK(rclc_publisher_init_best_effort(
-      &sonar_range_pub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Range),
-      "rover/sonar/range"));
-  RCCHECK(rclc_publisher_init_best_effort(
       &tof_status_pub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray),
       "rover/tof/status"));
+  RCCHECK(rclc_publisher_init_best_effort(
+      &rear_sectors_pub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray),
+      "rover/tof/rear_sectors"));
+  rear_sectors_msg.layout.dim.data = nullptr;
+  rear_sectors_msg.layout.dim.size = 0;
+  rear_sectors_msg.layout.dim.capacity = 0;
+  rear_sectors_msg.layout.data_offset = 0;
+  rear_sectors_msg.data.data = rear_sectors_data;
+  rear_sectors_msg.data.size = 3;
+  rear_sectors_msg.data.capacity = 3;
   RCCHECK(rclc_publisher_init_default(
       &tof_wifi_pub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray),
       "rover/tof/wifi"));
@@ -796,9 +800,6 @@ bool create_entities() {
   tof_front_msg.field_of_view = 0.80f;
   tof_front_left_msg = tof_front_msg;
   tof_front_right_msg = tof_front_msg;
-  fill_range(sonar_range_msg, -1.0f, 4.0f);
-  sonar_range_msg.radiation_type = sensor_msgs__msg__Range__ULTRASOUND;
-  sonar_range_msg.field_of_view = 0.26f;
 
   tof_l8_cols_msg.layout.dim.data = nullptr;
   tof_l8_cols_msg.layout.dim.size = 0;
@@ -838,7 +839,7 @@ void destroy_entities() {
   RCSOFTCHECK(rcl_publisher_fini(&tof_front_right_pub, &node));
   RCSOFTCHECK(rcl_publisher_fini(&tof_l8_cols_pub, &node));
   RCSOFTCHECK(rcl_publisher_fini(&tof_l8_grid_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&sonar_range_pub, &node));
+  RCSOFTCHECK(rcl_publisher_fini(&rear_sectors_pub, &node));
   RCSOFTCHECK(rcl_publisher_fini(&tof_status_pub, &node));
   RCSOFTCHECK(rcl_publisher_fini(&tof_wifi_pub, &node));
   RCSOFTCHECK(rcl_subscription_fini(&servo_angle_sub, &node));
@@ -1051,17 +1052,8 @@ void publish_sensors(uint32_t now) {
     }
   }
 
-  if (g_sonar_ok) {
-    fill_range(sonar_range_msg, g_sonar_m, 4.0f);
-    sonar_range_msg.radiation_type = sensor_msgs__msg__Range__ULTRASOUND;
-    sonar_range_msg.field_of_view = 0.26f;
-    sonar_range_msg.header.stamp.sec = sec;
-    sonar_range_msg.header.stamp.nanosec = nsec;
-    (void)rcl_publish(&sonar_range_pub, &sonar_range_msg, NULL);
-  }
-
-  tof_status_data[0] = g_sonar_m;
-  tof_status_data[1] = g_servo_deg;
+  tof_status_data[0] = -1.0f;
+  tof_status_data[1] = -1.0f;
   tof_status_data[2] = g_pca_ok ? 1.0f : 0.0f;
   // [3] IR TX frames sent, [4] IR RX edges, [5] RMT ok
   tof_status_data[3] = static_cast<float>(g_ir_tx_frames);
@@ -1075,7 +1067,7 @@ void publish_sensors(uint32_t now) {
   tof_status_data[10] = static_cast<float>(g_l8_top_status);
   // [11..14] device health (1=init/present, 0=missing or init failed).
   // Range of -1 / no-target is still healthy.
-  tof_status_data[11] = g_sonar_ok ? 1.0f : 0.0f;
+  tof_status_data[11] = rover_lidar_recent(now, 1000) ? 1.0f : 0.0f;
   tof_status_data[12] = g_l8_ok ? 1.0f : 0.0f;
   tof_status_data[13] = g_side_l_ok ? 1.0f : 0.0f;
   tof_status_data[14] = g_side_r_ok ? 1.0f : 0.0f;
@@ -1147,6 +1139,8 @@ void publish_lidar_scan(uint32_t now) {
   } else {
     lidar_scan_pub_fail++;
   }
+  lidar_rear::sector_mins(scan, rear_sectors_data);
+  (void)rcl_publish(&rear_sectors_pub, &rear_sectors_msg, NULL);
 }
 
 }  // namespace
@@ -1193,10 +1187,6 @@ void setup() {
   begin_sides();
   begin_pca();
 
-  g_sonar_ok = g_sonar.begin(SONAR_TRIG_PIN, SONAR_ECHO_PIN);
-  Serial.printf("Sonar TRIG=%d ECHO=%d %s\n", SONAR_TRIG_PIN, SONAR_ECHO_PIN,
-                g_sonar_ok ? "armed" : "fail");
-
   g_ir_rmt_ok = ROVER_IR_BEACON_ON && begin_ir_rmt();
   Serial.printf("IR TX GPIO%d RMT fleet beacon id %d: %s\n", IR_TX_PIN, FLEET_IR_ID,
                 g_ir_rmt_ok ? "ON" : "FAILED/off");
@@ -1216,17 +1206,11 @@ void setup() {
 
 void loop() {
   static uint32_t last_pub_ms = 0;
-  static uint32_t last_sonar_ms = 0;
   static uint32_t last_hb_ms = 0;
   const uint32_t now = millis();
 
   poll_l8();
   poll_sides();
-
-  if (g_sonar_ok && (now - last_sonar_ms) >= 200) {
-    last_sonar_ms = now;
-    g_sonar_m = g_sonar.read_range_m();
-  }
 
   {
     static uint32_t down_since = 0;
@@ -1310,10 +1294,11 @@ void loop() {
       tof_wifi_data[8] = (float)rover_wifi_roam_count();
       RCSOFTCHECK(rcl_publish(&tof_wifi_pub, &tof_wifi_msg, NULL));
     }
-    Serial.printf("hb [%s] l8=%s front=%.2f sideL=%.2f sideR=%.2f sonar=%.2f "
+    Serial.printf("hb [%s] l8=%s front=%.2f sideL=%.2f sideR=%.2f rearL=%.2f rearC=%.2f rearR=%.2f "
                   "lidar up=%d B/s=%lu pkt=%lu crc=%lu resync=%lu frm=%lu ovf=%lu "
                   "scans=%lu open=%lu\n",
-                  st, g_l8_ok ? "ok" : "--", g_l8_front, g_side_l_m, g_side_r_m, g_sonar_m,
+                  st, g_l8_ok ? "ok" : "--", g_l8_front, g_side_l_m, g_side_r_m,
+                  rear_sectors_data[0], rear_sectors_data[1], rear_sectors_data[2],
                   rover_lidar_started() ? 1 : 0,
                   static_cast<unsigned long>(rover_lidar_bytes_last_sec()),
                   static_cast<unsigned long>(rover_lidar_packets()),
