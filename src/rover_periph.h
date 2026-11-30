@@ -37,9 +37,8 @@ class RoverPeriph {
   void note_ir_rear_sample(uint32_t now_ms, float pan_deg, bool hit);
   void note_side_tof(uint32_t now_ms, float left_m, float right_m);
   void note_l8_cols(uint32_t now_ms, const float* cols, uint8_t n);
-  /** Rear-facing sonar → rear LEDs (135/180/225). m <= 0 = no reading. */
-  /** servo_deg < 0 = servo inactive/unknown → sonar is straight back (180° LED). */
-  void note_rear_sonar(uint32_t now_ms, float m, float servo_deg);
+  /** Rear_sectors topic floats [port-aft 135°, aft 180°, starboard-aft 225°]; see lidar_rear_sectors.h */
+  void note_rear_sectors(uint32_t now_ms, float m_port_aft, float m_aft, float m_starboard_aft);
 
   static constexpr uint8_t kMelodyReady = RoverSpeaker::kMelodyReady;
   static constexpr uint8_t kMelodyAutoStart = RoverSpeaker::kMelodyAutoStart;
