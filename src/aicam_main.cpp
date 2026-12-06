@@ -424,6 +424,9 @@ esp_err_t h_capture(httpd_req_t *req) {
 }
 
 #define PART_BOUNDARY "roverframe"
+#ifndef ROVER_CAM_STREAM_FPS   // MJPEG frames per second sent to each client (sensor keeps its own rate)
+#define ROVER_CAM_STREAM_FPS 10
+#endif
 // MJPEG on :81 — own TCP server, one FreeRTOS task per client (max kMaxStreamClients).
 void stream_client_task(void *arg) {
   WiFiClient *c = static_cast<WiFiClient *>(arg);
@@ -442,7 +445,10 @@ void stream_client_task(void *arg) {
              "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     uint32_t seq = 0;
     char hdr[96];
+    uint32_t last_sent_ms = 0;
     while (c->connected()) {
+      // Cap the stream so the camera's Wi-Fi uplink leaves room for the other Rover boards.
+      if (millis() - last_sent_ms < 1000 / ROVER_CAM_STREAM_FPS) { vTaskDelay(pdMS_TO_TICKS(3)); continue; }
       const size_t n = latest_frame(buf, &seq);
       if (!n) { vTaskDelay(pdMS_TO_TICKS(3)); continue; }
       const int h = snprintf(hdr, sizeof(hdr),
@@ -450,6 +456,7 @@ void stream_client_task(void *arg) {
                              static_cast<unsigned>(n));
       if (c->write(reinterpret_cast<const uint8_t *>(hdr), h) != static_cast<size_t>(h)) break;
       if (c->write(buf, n) != n) break;
+      last_sent_ms = millis();
       g_frames++;
     }
   }
