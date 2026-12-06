@@ -445,18 +445,20 @@ void stream_client_task(void *arg) {
              "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     uint32_t seq = 0;
     char hdr[96];
-    uint32_t last_sent_ms = 0;
+    constexpr uint32_t kPeriodMs = 1000 / ROVER_CAM_STREAM_FPS;
+    uint32_t slot_ms = millis() - kPeriodMs;  // start of the current send slot
     while (c->connected()) {
       // Cap the stream so the camera's Wi-Fi uplink leaves room for the other Rover boards.
-      if (millis() - last_sent_ms < 1000 / ROVER_CAM_STREAM_FPS) { vTaskDelay(pdMS_TO_TICKS(3)); continue; }
+      if (millis() - slot_ms < kPeriodMs) { vTaskDelay(pdMS_TO_TICKS(3)); continue; }
       const size_t n = latest_frame(buf, &seq);
       if (!n) { vTaskDelay(pdMS_TO_TICKS(3)); continue; }
+      // Fixed slots keep the average at the target rate; resync if we fell well behind.
+      slot_ms = (millis() - slot_ms < 2 * kPeriodMs) ? slot_ms + kPeriodMs : millis();
       const int h = snprintf(hdr, sizeof(hdr),
                              "\r\n--" PART_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
                              static_cast<unsigned>(n));
       if (c->write(reinterpret_cast<const uint8_t *>(hdr), h) != static_cast<size_t>(h)) break;
       if (c->write(buf, n) != n) break;
-      last_sent_ms = millis();
       g_frames++;
     }
   }
