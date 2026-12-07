@@ -3,13 +3,16 @@
 #include <stdint.h>
 
 #ifndef ROVER_WIFI_ROAM_RSSI_TRIGGER_DBM
-#define ROVER_WIFI_ROAM_RSSI_TRIGGER_DBM (-70)
+#define ROVER_WIFI_ROAM_RSSI_TRIGGER_DBM (-78)
 #endif
 #ifndef ROVER_WIFI_ROAM_HYSTERESIS_DB
 #define ROVER_WIFI_ROAM_HYSTERESIS_DB (8)
 #endif
 #ifndef ROVER_WIFI_ROAM_CHECK_MS
 #define ROVER_WIFI_ROAM_CHECK_MS (10000U)
+#endif
+#ifndef ROVER_WIFI_ROAM_MAX_CHECK_MS
+#define ROVER_WIFI_ROAM_MAX_CHECK_MS (60000U)   // fruitless scans back off 10 -> 20 -> 40 -> 60 s (each scan stalls traffic)
 #endif
 #ifndef ROVER_WIFI_ROAM_MIN_INTERVAL_MS
 #define ROVER_WIFI_ROAM_MIN_INTERVAL_MS (30000U)
@@ -24,6 +27,11 @@ void rover_wifi_roam_set_suppress(bool suppress);
 /** Non-blocking periodic roam check — call from main loop. */
 void rover_wifi_roam_tick(uint32_t now_ms);
 uint32_t rover_wifi_roam_count();
+/** Smoothed RSSI the roam policy uses (EMA, dBm). */
+int rover_wifi_roam_rssi_avg();
+/** Debug: scan once and roam to the same-SSID AP whose BSSID ends in last_octet (ignores hysteresis/interval).
+ *  The normal roam policy applies again afterwards. Returns false if a scan is already running. */
+bool rover_wifi_roam_prefer(uint8_t last_octet);
 /** Last octet of current BSSID, or 0 if unknown. */
 uint8_t rover_wifi_bssid_last_octet();
 /** Diagnostics: SCAN_DONE events (any source), app roam scans started, STA disconnects. */

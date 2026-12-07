@@ -17,6 +17,12 @@ uint32_t g_roam_count = 0;
 uint32_t g_last_check_ms = 0;
 uint32_t g_last_roam_ms = 0;
 bool g_roam_suppress = false;
+float g_rssi_avg = 0;          // EMA of WiFi.RSSI(), sampled every 1 s while up
+uint32_t g_rssi_sample_ms = 0;
+uint8_t g_prefer = 0;          // debug: BSSID last octet to roam to on the next scan (0 = none)
+bool g_scan_prefer = false;
+bool g_prefer_roam_now = false;
+uint32_t g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;   // grows after fruitless scans
 volatile uint32_t g_scan_done = 0;
 uint32_t g_app_scans = 0;
 volatile uint32_t g_sta_disc = 0;
@@ -191,6 +197,9 @@ void link_events(uint32_t now) {
     }
     g_link_had = true;
     g_link = Link::kUp;
+    g_rssi_avg = 0;
+    g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;
+    g_last_check_ms = now;   // let the EMA settle before the first roam check
     if (const uint8_t* b = WiFi.BSSID()) {
       memcpy(g_good_bssid, b, 6);
       g_good_ch = WiFi.channel();
@@ -272,7 +281,27 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
 
   int best_idx = -1;
   int best_rssi = -127;
-  const int current_rssi = WiFi.RSSI();
+  if (g_scan_prefer) {   // debug prefer: take the requested BSSID if seen, whatever its RSSI
+    g_scan_prefer = false;
+    const uint8_t want = g_prefer;
+    g_prefer = 0;
+    for (int i = 0; i < n; i++) {
+      const uint8_t* cand = WiFi.BSSID(i);
+      if (WiFi.SSID(i) == g_ssid && cand && cand[5] == want && WiFi.RSSI(i) > best_rssi) {
+        best_rssi = WiFi.RSSI(i);
+        best_idx = i;
+      }
+    }
+    if (best_idx < 0 || bssid_same(WiFi.BSSID(best_idx), g_scan_bssid_before)) {
+      Serial.printf("[wifi] prefer %02X: %s\n", want, best_idx < 0 ? "not seen" : "already on it");
+      WiFi.scanDelete();
+      return;
+    }
+    g_prefer_roam_now = true;
+  } else {
+  // Roam only when the current AP is weak (smoothed < trigger) and another is clearly better:
+  // >= HYSTERESIS dB above the smoothed current RSSI, not blocked. Plus MIN_INTERVAL between roams: no flapping.
+  const int current_rssi = (int)lroundf(g_rssi_avg);
 
   for (int i = 0; i < n; i++) {
     if (WiFi.SSID(i) != g_ssid) {
@@ -282,6 +311,9 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
     if (cand && bssid_same(cand, g_scan_bssid_before)) {
       continue;
     }
+    if (cand && is_blocked(cand, now_ms)) {
+      continue;
+    }
     const int rssi = WiFi.RSSI(i);
     if (rssi >= current_rssi + ROVER_WIFI_ROAM_HYSTERESIS_DB &&
         rssi > best_rssi) {
@@ -289,13 +321,19 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
       best_idx = i;
     }
   }
+  }
   if (best_idx < 0) {
+    WiFi.scanDelete();
+    g_check_ms = g_check_ms * 2 > ROVER_WIFI_ROAM_MAX_CHECK_MS ? ROVER_WIFI_ROAM_MAX_CHECK_MS : g_check_ms * 2;
+    return;
+  }
+  if (best_rssi != -127 && g_last_roam_ms && (now_ms - g_last_roam_ms) < ROVER_WIFI_ROAM_MIN_INTERVAL_MS &&
+      !g_prefer_roam_now) {
     WiFi.scanDelete();
     return;
   }
-  if (g_last_roam_ms && (now_ms - g_last_roam_ms) < ROVER_WIFI_ROAM_MIN_INTERVAL_MS) {
-    return;
-  }
+  g_prefer_roam_now = false;
+  g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;
 
   const uint8_t* tgt = WiFi.BSSID(best_idx);
   const int32_t ch = WiFi.channel(best_idx);
@@ -388,13 +426,32 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
-  if (g_last_check_ms && (now_ms - g_last_check_ms) < ROVER_WIFI_ROAM_CHECK_MS) {
+  if (g_prefer && !g_scan_prefer) {
+    g_scan_prefer = true;
+    g_scan_rssi_before = WiFi.RSSI();
+    copy_current_bssid(g_scan_bssid_before);
+    g_app_scans++;
+    const int rc = WiFi.scanNetworks(true, false);
+    if (rc == -1) {
+      g_scan = ScanPhase::kRunning;
+    } else {
+      finish_scan_and_maybe_roam(now_ms);
+    }
+    return;
+  }
+  if (now_ms - g_rssi_sample_ms >= 1000U) {
+    g_rssi_sample_ms = now_ms;
+    const int r = WiFi.RSSI();
+    if (r < 0) g_rssi_avg = (g_rssi_avg == 0) ? (float)r : g_rssi_avg * 0.8f + (float)r * 0.2f;   // ~5 s EMA
+  }
+  if (g_last_check_ms && (now_ms - g_last_check_ms) < g_check_ms) {
     return;
   }
   g_last_check_ms = now_ms;
 
-  const int rssi = WiFi.RSSI();
-  if (rssi >= ROVER_WIFI_ROAM_RSSI_TRIGGER_DBM) {
+  const int rssi = (int)lroundf(g_rssi_avg);
+  if (g_rssi_avg == 0 || rssi >= ROVER_WIFI_ROAM_RSSI_TRIGGER_DBM) {
+    g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;   // healthy again: next weak spell scans promptly
     return;
   }
 
@@ -410,6 +467,12 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
 }
 
 uint32_t rover_wifi_roam_count() { return g_roam_count; }
+int rover_wifi_roam_rssi_avg() { return (int)lroundf(g_rssi_avg); }
+bool rover_wifi_roam_prefer(uint8_t last_octet) {
+  if (g_scan == ScanPhase::kRunning || g_prefer) return false;
+  g_prefer = last_octet;
+  return true;
+}
 
 uint8_t rover_wifi_bssid_last_octet() {
   const uint8_t* b = WiFi.BSSID();
