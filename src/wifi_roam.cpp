@@ -79,6 +79,9 @@ volatile bool g_evt_ip = false;
 volatile uint8_t g_evt_reason = 0;
 uint8_t g_evt_bssid[6] = {0};
 uint8_t g_last_reason = 0;
+bool g_good_set = false;          // last BSSID/channel we had an IP on: first re-join goes straight there
+uint8_t g_good_bssid[6] = {0};
+int32_t g_good_ch = 0;
 
 struct Blocked { uint8_t b[6]; uint32_t until_ms; };
 Blocked g_blocked[6] = {};
@@ -188,6 +191,11 @@ void link_events(uint32_t now) {
     }
     g_link_had = true;
     g_link = Link::kUp;
+    if (const uint8_t* b = WiFi.BSSID()) {
+      memcpy(g_good_bssid, b, 6);
+      g_good_ch = WiFi.channel();
+      g_good_set = true;
+    }
     g_link_attempts = 0;
     g_link_join_ms = 12000;
     WiFi.setSleep(WIFI_PS_NONE);
@@ -223,6 +231,14 @@ void link_tick(uint32_t now) {
     case Link::kBackoff:
       if ((int32_t)(now - g_link_next_ms) < 0) break;
       WiFi.disconnect(false);
+      // Fast path (ESP-IDF "fast connect"): first try after a loss goes straight to the AP we just had,
+      // no scan, unless it is the one that refused/dropped us. Later tries scan for the best other BSSID.
+      if (g_link_attempts == 0 && g_good_set && !is_blocked(g_good_bssid, now)) {
+        link_join(g_good_bssid, g_good_ch, now);
+        g_link_join_ms = 6000;
+        break;
+      }
+      g_link_join_ms = 12000;
       g_app_scans++;
       if (WiFi.scanNetworks(true, false) == -1) {
         g_link = Link::kScanning;
