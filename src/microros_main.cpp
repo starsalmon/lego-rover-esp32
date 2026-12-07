@@ -2328,11 +2328,10 @@ void setup() {
   IPAddress rover_agent_ip;
   rover_agent_ip.fromString(ROVER_AGENT_IP);
   // Strongest AP at join + app-level roam when signal is weak (multi-AP same SSID).
-  rover_wifi_sta_common_setup((int)WIFI_POWER_19_5dBm);
+  rover_wifi_sta_common_setup(0);  // 0 = leave TX power at the driver's auto/default
   rover_wifi_roam_init(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
   set_microros_wifi_transports(ROVER_WIFI_SSID, ROVER_WIFI_PASS, rover_agent_ip, ROVER_AGENT_PORT);
   WiFi.setSleep(WIFI_PS_NONE);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   Serial.printf("WiFi -> server agent %s:%d  ESP IP=%s\n", ROVER_AGENT_IP, ROVER_AGENT_PORT,
                 WiFi.localIP().toString().c_str());
 #if defined(ROVER_PERIPH)
