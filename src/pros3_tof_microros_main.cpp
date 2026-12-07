@@ -907,14 +907,15 @@ void wifi_start() {
   WiFi.setHostname(ROVER_HOSTNAME);
   rover_wifi_sta_common_setup(ROVER_WIFI_TXPOWER);
   rover_wifi_roam_init(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
-  WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
+  rover_wifi_link_begin();   // link manager owns association + endless re-joins (wifi_roam.h)
 #if ROVER_WIFI_TXPOWER
   WiFi.setTxPower((wifi_power_t)ROVER_WIFI_TXPOWER);
 #endif
   Serial.printf("WiFi connecting SSID=%s ", ROVER_WIFI_SSID);
   {
     const uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 20000UL) {
+    while (!rover_wifi_link_up() && (millis() - t0) < 20000UL) {
+      rover_wifi_roam_tick(millis());
       delay(250);
       Serial.print('.');
     }
@@ -939,6 +940,19 @@ void wifi_start() {
 }
 
 void handle_ros_state() {
+  {
+    static uint32_t seen_epoch = 0;   // Wi-Fi re-joined: rebuild the session + UDP transport
+    const uint32_t ep = rover_wifi_link_epoch();
+    if (ep != seen_epoch) {
+      seen_epoch = ep;
+      if (ros_state == RosState::kConnected) {
+        Serial.printf("[diag %lu] Wi-Fi re-joined (epoch %lu): micro-ROS session re-init\n",
+                      (unsigned long)millis(), (unsigned long)ep);
+        ros_state = RosState::kDisconnect;
+      }
+    }
+    if (!rover_wifi_link_up() && ros_state == RosState::kWaitAgent) return;
+  }
   switch (ros_state) {
     case RosState::kWaitAgent:
       if (rmw_uros_ping_agent(100, 1) == RMW_RET_OK) {
@@ -1212,20 +1226,6 @@ void loop() {
 
   poll_l8();
   poll_sides();
-
-  {
-    static uint32_t down_since = 0;
-    if (WiFi.status() == WL_CONNECTED) {
-      down_since = 0;
-    } else if (!down_since) {
-      down_since = now;
-    } else if (now - down_since > 15000UL) {
-      down_since = now;
-      Serial.println("WiFi down 15 s - reconnect (strongest AP via scan policy)");
-      WiFi.disconnect(false);
-      WiFi.begin(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
-    }
-  }
 
   rover_wifi_roam_tick(now);
 

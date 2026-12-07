@@ -62,6 +62,188 @@ void apply_assisted_roaming() {
   }
 }
 
+// ---------------- STA link manager (see wifi_roam.h) ----------------
+enum class Link : uint8_t { kJoining, kUp, kBackoff, kScanning };
+Link g_link = Link::kJoining;
+uint32_t g_link_t0 = 0;          // join start / scan start
+uint32_t g_link_next_ms = 0;     // backoff deadline
+uint32_t g_link_attempts = 0;
+uint32_t g_link_epoch = 0;
+bool g_link_had = false;
+bool g_link_tgt_set = false;
+uint8_t g_link_tgt[6] = {0};
+uint32_t g_link_join_ms = 12000;
+portMUX_TYPE g_evt_mux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool g_evt_disc = false;
+volatile bool g_evt_ip = false;
+volatile uint8_t g_evt_reason = 0;
+uint8_t g_evt_bssid[6] = {0};
+uint8_t g_last_reason = 0;
+
+struct Blocked { uint8_t b[6]; uint32_t until_ms; };
+Blocked g_blocked[6] = {};
+
+bool reason_is_own_leave(uint8_t r) {
+  // 3 AUTH_LEAVE / 8 ASSOC_LEAVE: we left (WiFi.disconnect, roam, test drop); 207 ROAMING.
+  return r == WIFI_REASON_AUTH_LEAVE || r == WIFI_REASON_ASSOC_LEAVE || r == 207;
+}
+
+bool is_blocked(const uint8_t* b, uint32_t now) {
+  for (auto& e : g_blocked) {
+    if (e.until_ms && (int32_t)(e.until_ms - now) > 0 && bssid_same(e.b, b)) return true;
+  }
+  return false;
+}
+
+void block_bssid(const uint8_t* b, uint32_t now, uint32_t ms) {
+  static const uint8_t zero[6] = {0};
+  if (!b || bssid_same(b, zero)) return;
+  Blocked* slot = &g_blocked[0];
+  for (auto& e : g_blocked) {
+    if (bssid_same(e.b, b)) { slot = &e; break; }
+    if (!e.until_ms || (int32_t)(e.until_ms - now) <= 0) slot = &e;
+  }
+  memcpy(slot->b, b, 6);
+  slot->until_ms = (now + ms) | 1;
+  Serial.printf("[wifi] block %02X:%02X:%02X:%02X:%02X:%02X for %lus\n", b[0], b[1], b[2], b[3], b[4],
+                b[5], (unsigned long)(ms / 1000));
+}
+
+uint32_t backoff_ms(uint32_t attempt) {
+  uint32_t d = 300U << (attempt > 5 ? 5 : attempt);   // 0.3, 0.6, 1.2, 2.4, 4.8, 9.6 s
+  if (d > 8000U) d = 8000U;
+  return d + (uint32_t)random(0, 250);
+}
+
+void link_join(const uint8_t* bssid, int32_t ch, uint32_t now) {
+  g_link_attempts++;
+  if (bssid) {
+    memcpy(g_link_tgt, bssid, 6);
+    g_link_tgt_set = true;
+    Serial.printf("[wifi] join #%lu ch%ld ", (unsigned long)g_link_attempts, (long)ch);
+    log_bssid("bssid", g_link_tgt);
+    WiFi.begin(g_ssid, g_pass, ch, g_link_tgt);
+  } else {
+    g_link_tgt_set = false;
+    Serial.printf("[wifi] join #%lu any BSSID\n", (unsigned long)g_link_attempts);
+    WiFi.begin(g_ssid, g_pass);
+  }
+  g_link = Link::kJoining;
+  g_link_t0 = now;
+}
+
+void link_to_backoff(uint32_t now) {
+  g_link = Link::kBackoff;
+  g_link_next_ms = now + backoff_ms(g_link_attempts);
+}
+
+void link_pick_and_join(int n, uint32_t now) {
+  int best = -1, best_rssi = -127, any = -1, any_rssi = -127;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != g_ssid) continue;
+    const uint8_t* b = WiFi.BSSID(i);
+    const int r = WiFi.RSSI(i);
+    if (!b) continue;
+    if (r > any_rssi) { any_rssi = r; any = i; }
+    if (!is_blocked(b, now) && r > best_rssi) { best_rssi = r; best = i; }
+  }
+  const int pick = best >= 0 ? best : any;   // all blocked -> strongest anyway (never stop)
+  if (pick < 0) {
+    WiFi.scanDelete();
+    link_join(nullptr, 0, now);   // SSID not seen: let the driver search all channels
+    return;
+  }
+  uint8_t b[6];
+  memcpy(b, WiFi.BSSID(pick), 6);
+  const int32_t ch = WiFi.channel(pick);
+  Serial.printf("[wifi] scan: %d APs, pick rssi %d%s\n", n, WiFi.RSSI(pick), best < 0 ? " (all blocked)" : "");
+  WiFi.scanDelete();
+  link_join(b, ch, now);
+}
+
+void link_events(uint32_t now) {
+  bool disc = false, ip = false;
+  uint8_t reason = 0, bssid[6];
+  portENTER_CRITICAL(&g_evt_mux);
+  disc = g_evt_disc; ip = g_evt_ip; reason = g_evt_reason; memcpy(bssid, g_evt_bssid, 6);
+  g_evt_disc = false; g_evt_ip = false;
+  portEXIT_CRITICAL(&g_evt_mux);
+  if (disc) {
+    g_last_reason = reason;
+    const bool stale = g_link == Link::kJoining && g_link_tgt_set && !bssid_same(bssid, g_link_tgt) &&
+                       reason_is_own_leave(reason);   // leaving the old AP while joining a new one
+    if (!stale && (g_link == Link::kUp || g_link == Link::kJoining)) {
+      Serial.printf("[wifi] disconnected reason=%u ", (unsigned)reason);
+      log_bssid("bssid", bssid);
+      if (!reason_is_own_leave(reason)) block_bssid(bssid, now, 60000);
+      g_scan = ScanPhase::kIdle;
+      link_to_backoff(now);
+    }
+  }
+  if (ip && WiFi.status() == WL_CONNECTED) {
+    if (g_link_had) {
+      g_link_epoch++;
+      Serial.printf("[wifi] re-joined after %lu attempts (epoch %lu) rssi %d\n",
+                    (unsigned long)g_link_attempts, (unsigned long)g_link_epoch, WiFi.RSSI());
+    }
+    g_link_had = true;
+    g_link = Link::kUp;
+    g_link_attempts = 0;
+    g_link_join_ms = 12000;
+    WiFi.setSleep(WIFI_PS_NONE);
+  }
+}
+
+void link_tick(uint32_t now) {
+  link_events(now);
+  switch (g_link) {
+    case Link::kUp: {
+      static uint32_t down_seen = 0;   // safety net if a DISCONNECTED event was missed
+      if (WiFi.status() == WL_CONNECTED) { down_seen = 0; break; }
+      if (!down_seen) { down_seen = now | 1; break; }
+      if (now - down_seen > 3000) {
+        down_seen = 0;
+        Serial.println("[wifi] link down without event");
+        link_to_backoff(now);
+      }
+      break;
+    }
+    case Link::kJoining:
+      if (WiFi.status() == WL_CONNECTED && (uint32_t)WiFi.localIP() != 0) {
+        portENTER_CRITICAL(&g_evt_mux); g_evt_ip = true; portEXIT_CRITICAL(&g_evt_mux);   // missed GOT_IP
+        break;
+      }
+      if (now - g_link_t0 > g_link_join_ms) {
+        Serial.printf("[wifi] join timeout (%lus)\n", (unsigned long)(g_link_join_ms / 1000));
+        if (g_link_tgt_set) block_bssid(g_link_tgt, now, 30000);
+        WiFi.disconnect(false);
+        link_to_backoff(now);
+      }
+      break;
+    case Link::kBackoff:
+      if ((int32_t)(now - g_link_next_ms) < 0) break;
+      WiFi.disconnect(false);
+      g_app_scans++;
+      if (WiFi.scanNetworks(true, false) == -1) {
+        g_link = Link::kScanning;
+        g_link_t0 = now;
+      } else {
+        link_join(nullptr, 0, now);
+      }
+      break;
+    case Link::kScanning: {
+      const int n = WiFi.scanComplete();
+      if (n == -1) {
+        if (now - g_link_t0 > 8000) { WiFi.scanDelete(); link_join(nullptr, 0, now); }
+        break;
+      }
+      if (n < 0) { link_join(nullptr, 0, now); break; }
+      link_pick_and_join(n, now);
+      break;
+    }
+  }
+}
+
 void finish_scan_and_maybe_roam(uint32_t now_ms) {
   const int n = WiFi.scanComplete();
   g_scan = ScanPhase::kIdle;
@@ -117,7 +299,7 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
   g_last_roam_ms = now_ms;
   WiFi.scanDelete();
   WiFi.disconnect(false);
-  WiFi.begin(g_ssid, g_pass, ch, tgt_bssid);
+  link_join(tgt_bssid, ch, now_ms);
 }
 
 }  // namespace
@@ -125,7 +307,8 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
 void rover_wifi_sta_common_setup(int tx_power_wifi_enum) {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);        // no NVS write per WiFi.begin()
+  WiFi.setAutoReconnect(false);  // the link manager owns reconnects (see wifi_roam.h)
   WiFi.setSleep(WIFI_PS_NONE);
   esp_wifi_set_ps(WIFI_PS_NONE);
   if (tx_power_wifi_enum != 0) {
@@ -136,8 +319,23 @@ void rover_wifi_sta_common_setup(int tx_power_wifi_enum) {
     g_evt_hooked = true;
     WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { g_scan_done++; },
                  ARDUINO_EVENT_WIFI_SCAN_DONE);
-    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { g_sta_disc++; },
-                 ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    WiFi.onEvent(
+        [](arduino_event_id_t, arduino_event_info_t info) {
+          g_sta_disc++;
+          portENTER_CRITICAL(&g_evt_mux);
+          g_evt_disc = true;
+          g_evt_reason = info.wifi_sta_disconnected.reason;
+          memcpy(g_evt_bssid, info.wifi_sta_disconnected.bssid, 6);
+          portEXIT_CRITICAL(&g_evt_mux);
+        },
+        ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    WiFi.onEvent(
+        [](arduino_event_id_t, arduino_event_info_t) {
+          portENTER_CRITICAL(&g_evt_mux);
+          g_evt_ip = true;
+          portEXIT_CRITICAL(&g_evt_mux);
+        },
+        ARDUINO_EVENT_WIFI_STA_GOT_IP);
   }
 }
 
@@ -150,7 +348,11 @@ void rover_wifi_roam_init(const char* ssid, const char* pass) {
 void rover_wifi_roam_set_suppress(bool suppress) { g_roam_suppress = suppress; }
 
 void rover_wifi_roam_tick(uint32_t now_ms) {
-  if (!g_ssid[0] || g_roam_suppress) {
+  if (!g_ssid[0]) {
+    return;
+  }
+  link_tick(now_ms);
+  if (g_link != Link::kUp || g_roam_suppress) {
     return;
   }
 
@@ -216,4 +418,17 @@ int rover_wifi_rm_btm_bits() {
     return -1;
   }
   return (cfg.sta.rm_enabled ? 1 : 0) | (cfg.sta.btm_enabled ? 2 : 0);
+}
+
+void rover_wifi_link_begin() {
+  g_link_join_ms = 20000;   // first join after boot may be slow
+  link_join(nullptr, 0, millis());
+}
+bool rover_wifi_link_up() { return g_link == Link::kUp; }
+uint32_t rover_wifi_link_epoch() { return g_link_epoch; }
+uint8_t rover_wifi_link_last_reason() { return g_last_reason; }
+uint32_t rover_wifi_link_attempts() { return g_link_attempts; }
+void rover_wifi_link_test_drop() {
+  Serial.println("[wifi] test drop requested");
+  WiFi.disconnect(false);   // ASSOC_LEAVE: not blocked, manager re-joins after backoff
 }

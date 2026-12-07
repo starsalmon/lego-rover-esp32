@@ -34,3 +34,27 @@ uint32_t rover_wifi_disconnect_count();
 int rover_wifi_ps_mode();
 /** bit0 = 802.11k rm, bit1 = 802.11v btm as currently configured. */
 int rover_wifi_rm_btm_bits();
+
+/* ---- STA link manager (2026-12-07) ----------------------------------------------------------
+ * Owns association instead of Arduino's autoReconnect, which re-joins the same strongest BSSID and
+ * gives up for good on some reasons (AUTH_FAIL), so an AP that refuses the board (UniFi AP lock) or a
+ * BSSID that went out of range left the board offline until a power cycle. Pattern: the ESP-IDF
+ * station example's event-driven reconnect, plus exponential backoff and a short BSSID blocklist:
+ *   STA_DISCONNECTED (any reason) -> backoff (0.3 s * 2^n, cap 8 s, never gives up) -> async scan ->
+ *   join the strongest same-SSID BSSID that has not just refused/dropped us -> GOT_IP = up.
+ * Reasons where the AP refused or was lost (everything except our own leave/roam) block that BSSID
+ * for 60 s; if every candidate is blocked the strongest is tried anyway. A join that has no IP in
+ * 12 s counts as a failure. Each re-join after a loss bumps rover_wifi_link_epoch(): the micro-ROS
+ * code tears its session down on a new epoch so the UDP transport and entities are rebuilt clean. */
+/** Start the first association (replaces WiFi.begin / set_microros_wifi_transports' begin). */
+void rover_wifi_link_begin();
+/** True while associated with an IP. */
+bool rover_wifi_link_up();
+/** Bumps on every successful re-join after a link loss (not the first join). */
+uint32_t rover_wifi_link_epoch();
+/** Last STA_DISCONNECTED reason (wifi_err_reason_t), 0 if none. */
+uint8_t rover_wifi_link_last_reason();
+/** Join attempts since the link was last up (0 while up). */
+uint32_t rover_wifi_link_attempts();
+/** Diagnostic: drop the association now; the manager re-joins by itself. */
+void rover_wifi_link_test_drop();

@@ -1539,6 +1539,25 @@ void on_cmd(const void *msgin) {
 
 static void handle_ros_state() {
   const uint32_t now = millis();
+#if defined(ROVER_MICROROS_WIFI)
+  {
+    // Wi-Fi re-joined after a loss: rebuild the XRCE session + UDP transport from scratch rather
+    // than waiting for ping misses on a session the agent may already have reaped.
+    static uint32_t seen_epoch = 0;
+    const uint32_t ep = rover_wifi_link_epoch();
+    if (ep != seen_epoch) {
+      seen_epoch = ep;
+      if (ros_state == RosState::kConnected || ros_state == RosState::kConnect) {
+        Serial.printf("[diag %lu] Wi-Fi re-joined (epoch %lu): micro-ROS session re-init\n",
+                      (unsigned long)now, (unsigned long)ep);
+        ros_state = RosState::kDisconnect;
+      }
+    }
+    if (!rover_wifi_link_up() && ros_state == RosState::kWaitAgent) {
+      return;   // no point pinging the agent with no association
+    }
+  }
+#endif
   switch (ros_state) {
   case RosState::kWaitAgent:
     if (now - last_uros_ping_ms < 400) {
@@ -2336,7 +2355,24 @@ void setup() {
   // Strongest AP at join + app-level roam when signal is weak (multi-AP same SSID).
   rover_wifi_sta_common_setup(0);  // 0 = leave TX power at the driver's auto/default
   rover_wifi_roam_init(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
-  set_microros_wifi_transports(ROVER_WIFI_SSID, ROVER_WIFI_PASS, rover_agent_ip, ROVER_AGENT_PORT);
+  // The link manager (wifi_roam) owns association and endless re-joins; the micro-ROS UDP transport is
+  // registered without the library's own WiFi.begin() + blocking wait (that loop never re-joined).
+  rover_wifi_link_begin();
+  {
+    const uint32_t t0 = millis();
+    while (!rover_wifi_link_up() && (millis() - t0) < 20000UL) {
+      rover_wifi_roam_tick(millis());
+      delay(50);
+    }
+  }
+  {
+    static struct micro_ros_agent_locator locator;
+    locator.address = rover_agent_ip;
+    locator.port = ROVER_AGENT_PORT;
+    rmw_uros_set_custom_transport(false, (void *)&locator, platformio_transport_open,
+                                  platformio_transport_close, platformio_transport_write,
+                                  platformio_transport_read);
+  }
   WiFi.setSleep(WIFI_PS_NONE);
   Serial.printf("WiFi -> server agent %s:%d  ESP IP=%s\n", ROVER_AGENT_IP, ROVER_AGENT_PORT,
                 WiFi.localIP().toString().c_str());
@@ -2624,10 +2660,12 @@ void loop() {
 #if defined(ROVER_MICROROS_WIFI)
       if (n >= 0 && n < DRIVE_DIAG_MAX) {
         const int m = snprintf(drive_diag_buf + n, sizeof(drive_diag_buf) - n,
-               " bssid=%02X roams=%lu ch=%d scans=%lu/%lu wdisc=%lu ps=%d kv=%d",
+               " bssid=%02X roams=%lu ch=%d scans=%lu/%lu wdisc=%lu ps=%d kv=%d wrej=%lu wrsn=%u watt=%lu",
                rover_wifi_bssid_last_octet(), (unsigned long)rover_wifi_roam_count(), (int)WiFi.channel(),
                (unsigned long)rover_wifi_scan_done_count(), (unsigned long)rover_wifi_app_scan_count(),
-               (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits());
+               (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits(),
+               (unsigned long)rover_wifi_link_epoch(), (unsigned)rover_wifi_link_last_reason(),
+               (unsigned long)rover_wifi_link_attempts());
         if (m > 0) n += m;
       }
 #endif

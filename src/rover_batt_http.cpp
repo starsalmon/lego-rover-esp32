@@ -2,6 +2,9 @@
 
 #include <WebServer.h>
 #include <math.h>
+#include <WiFi.h>
+
+#include "wifi_roam.h"
 
 namespace {
 
@@ -33,6 +36,25 @@ void handle_battery() {
   s_srv->send(200, "application/json", buf);
 }
 
+// Link-manager diagnostics. GET /wifi: link state. POST /wifi/drop: drop the association once so a
+// parked reconnect test can confirm the re-join (no motion involved).
+void handle_wifi() {
+  char buf[200];
+  const uint8_t *b = WiFi.BSSID();
+  snprintf(buf, sizeof(buf),
+           "{\"up\":%d,\"rssi\":%d,\"ch\":%d,\"bssid\":\"%02X\",\"epoch\":%lu,\"reason\":%u,\"disc\":%lu,\"uptime_ms\":%lu}",
+           (int)rover_wifi_link_up(), WiFi.RSSI(), (int)WiFi.channel(), b ? b[5] : 0,
+           (unsigned long)rover_wifi_link_epoch(), (unsigned)rover_wifi_link_last_reason(),
+           (unsigned long)rover_wifi_disconnect_count(), (unsigned long)millis());
+  s_srv->send(200, "application/json", buf);
+}
+
+void handle_wifi_drop() {
+  s_srv->send(200, "application/json", "{\"ok\":true,\"drop\":true}");
+  delay(50);
+  rover_wifi_link_test_drop();
+}
+
 }  // namespace
 
 void rover_batt_http_begin() {
@@ -41,6 +63,8 @@ void rover_batt_http_begin() {
   }
   s_srv = new WebServer(80);
   s_srv->on("/battery", HTTP_GET, handle_battery);
+  s_srv->on("/wifi", HTTP_GET, handle_wifi);
+  s_srv->on("/wifi/drop", HTTP_POST, handle_wifi_drop);
   s_srv->begin();
   Serial.println("battery HTTP /battery on :80");
 }
