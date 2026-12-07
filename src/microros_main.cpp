@@ -165,7 +165,13 @@ static rcl_subscription_t sonar_cal_sweep_sub;
 static rcl_publisher_t imu_pub;
 static rcl_publisher_t drive_diag_pub;
 static std_msgs__msg__String drive_diag_msg;
-static char drive_diag_buf[768];
+// /rover/drive_diag is BEST_EFFORT. On this board the micro-ROS custom transport MTU is 512 and the
+// best-effort output stream is one MTU with no fragmentation, so a message that does not fit is silently
+// dropped. The old single line was ~493 chars idle and grew past the MTU once driving (signed lin/ang/tgt/cur,
+// longer counters), so drive_diag vanished exactly when it mattered (2026-12-07). It is now two lines per
+// second, part=h (health/Wi-Fi) and part=d (drive/ticks/PS4), each capped at DRIVE_DIAG_MAX chars.
+static constexpr int DRIVE_DIAG_MAX = 440;
+static char drive_diag_buf[DRIVE_DIAG_MAX + 1];
 static uint32_t imu_retry_count = 0;
 static uint32_t tick_pub_count = 0;
 static rcl_publisher_t bump_pub;
@@ -2579,18 +2585,27 @@ void loop() {
 #endif
       const char* imu_gate = !mpu.ok() ? "mpu_not_ok" : "none";
       const char* tick_gate = "none";
+      auto pub_diag = [](int n) {
+        if (n < 0) n = 0;
+        if (n > DRIVE_DIAG_MAX) n = DRIVE_DIAG_MAX;  // snprintf truncated; never exceed the best-effort MTU
+        drive_diag_msg.data.data = drive_diag_buf;
+        drive_diag_msg.data.size = (size_t)n;
+        drive_diag_msg.data.capacity = sizeof(drive_diag_buf);
+        if (uros_lock()) {
+          RCSOFTCHECK(rcl_publish(&drive_diag_pub, &drive_diag_msg, NULL));
+          uros_unlock();
+        }
+      };
+      // part=h: board health, micro-ROS link and Wi-Fi.
       int n = snprintf(drive_diag_buf, sizeof(drive_diag_buf),
-               "t=%lu mpu=%d imu_retry=%lu imu_gate=%s i2c43_44=[%s] mcp=%d "
-               "ent=%d sup=%d up=%lu lost=%lu fail=%lu@%d rc=%d miss=%lu rssi=%d "
-               "ticksL=%lu ticksR=%lu tick_pubs=%lu tick_gate=%s bat=%.2f heap=%u ring_l8_rx=%lu "
-               "ring_l8_age=%ld ring_side_rx=%lu ring_front=%.2f",
+               "part=h t=%lu mpu=%d imu_retry=%lu imu_gate=%s i2c43_44=[%s] mcp=%d "
+               "ent=%d sup=%d up=%lu lost=%lu fail=%lu@%d rc=%d miss=%lu rssi=%d bat=%.2f heap=%u "
+               "ring_l8_rx=%lu ring_l8_age=%ld ring_side_rx=%lu ring_front=%.2f",
                (unsigned long)now, (int)mpu.ok(), (unsigned long)imu_retry_count, imu_gate,
                scan, mcp_ok, (int)entities_ok, (int)support_ok,
                (unsigned long)uros_diag_up, (unsigned long)uros_diag_lost,
                (unsigned long)uros_diag_fail, uros_diag_fail_line, uros_diag_fail_rc,
                (unsigned long)uros_diag_miss_total, WiFi.RSSI(),
-               (unsigned long)direct_left_ticks, (unsigned long)direct_right_ticks,
-               (unsigned long)tick_pub_count, tick_gate,
 #ifdef ROVER_TDISPLAY_S3
                battery.voltage(),
 #else
@@ -2606,19 +2621,23 @@ void loop() {
                0UL, -1L, 0UL, -1.0f
 #endif
                );
-      if (n < 0) n = 0;
-      if (n < (int)sizeof(drive_diag_buf) - 1) {
-        const int now_ms_i = (int)millis();
+#if defined(ROVER_MICROROS_WIFI)
+      if (n >= 0 && n < DRIVE_DIAG_MAX) {
         const int m = snprintf(drive_diag_buf + n, sizeof(drive_diag_buf) - n,
-#if defined(ROVER_MICROROS_WIFI)
-               " bssid=%02X roams=%lu ch=%d scans=%lu/%lu wdisc=%lu ps=%d kv=%d"
-#endif
-               " estop=%d batcrit=%d sblk=%ld ses=%d lin=%.2f ang=%.2f tgt=%.2f/%.2f cur=%.2f/%.2f stalls=%lu bumps=%lu cmds=%lu drop=%lu",
-#if defined(ROVER_MICROROS_WIFI)
+               " bssid=%02X roams=%lu ch=%d scans=%lu/%lu wdisc=%lu ps=%d kv=%d",
                rover_wifi_bssid_last_octet(), (unsigned long)rover_wifi_roam_count(), (int)WiFi.channel(),
                (unsigned long)rover_wifi_scan_done_count(), (unsigned long)rover_wifi_app_scan_count(),
-               (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits(),
+               (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits());
+        if (m > 0) n += m;
+      }
 #endif
+      pub_diag(n);
+      // part=d: drive state, wheel commands (rover_odom reads tgt/cur + ps4_man from this line), ticks, PS4.
+      const int now_ms_i = (int)millis();
+      n = snprintf(drive_diag_buf, sizeof(drive_diag_buf),
+               "part=d t=%lu estop=%d batcrit=%d sblk=%ld ses=%d lin=%.2f ang=%.2f tgt=%.2f/%.2f cur=%.2f/%.2f "
+               "stalls=%lu bumps=%lu cmds=%lu drop=%lu ticksL=%lu ticksR=%lu tick_pubs=%lu tick_gate=%s",
+               (unsigned long)now,
 #ifdef ROVER_TDISPLAY_S3
                (int)estop.active(), (int)battery.critical(),
 #else
@@ -2627,11 +2646,11 @@ void loop() {
                (long)((int)stall_block_until - now_ms_i), (int)pi_session_sub_value, last_lin, last_ang,
                drv.tgt_left(), drv.tgt_right(), drv.cur_left(), drv.cur_right(),
                (unsigned long)diag_stall_count, (unsigned long)diag_bump_count,
-               (unsigned long)diag_cmd_count, (unsigned long)diag_cmd_drop);
-        if (m > 0) n += m;
-      }
+               (unsigned long)diag_cmd_count, (unsigned long)diag_cmd_drop,
+               (unsigned long)direct_left_ticks, (unsigned long)direct_right_ticks,
+               (unsigned long)tick_pub_count, tick_gate);
 #if defined(ROVER_MICROROS_WIFI) && defined(ENABLE_PS4_ESPNOW)
-      if (n < (int)sizeof(drive_diag_buf) - 1) {
+      if (n >= 0 && n < DRIVE_DIAG_MAX) {
         RoverPs4LinkStatus ps4s{};
         rover_ps4_link_status(&ps4s);
         const int p4 = snprintf(
@@ -2644,14 +2663,7 @@ void loop() {
         if (p4 > 0) n += p4;
       }
 #endif
-      if (n >= (int)sizeof(drive_diag_buf)) n = sizeof(drive_diag_buf) - 1;
-      drive_diag_msg.data.data = drive_diag_buf;
-      drive_diag_msg.data.size = (size_t)n;
-      drive_diag_msg.data.capacity = sizeof(drive_diag_buf);
-      if (uros_lock()) {
-        RCSOFTCHECK(rcl_publish(&drive_diag_pub, &drive_diag_msg, NULL));
-        uros_unlock();
-      }
+      pub_diag(n);
     }
   }
 
