@@ -99,7 +99,11 @@ bool rover_cmd_mix_twist(float lin, float ang, float yaw_rate, float dt, bool so
 
   float l = 0.0f;
   float r = 0.0f;
-  constexpr float STEER_DEAD = 0.02f;
+  // Small dead band so the NUC can ask for gentle arcs (a 0.02 band forced heading-hold straight or a 0.03 pivot).
+#ifndef ROVER_STEER_DEAD
+#define ROVER_STEER_DEAD 0.005f
+#endif
+  constexpr float STEER_DEAD = ROVER_STEER_DEAD;
 
   // cmd_vel: linear.x cruise, angular.z turn (CMD_VEL_CROSS_FIX=0). MOTOR_INVERT_* in SmoothDrive::_apply only.
   if (fabsf(turn) < STEER_DEAD) {
@@ -112,8 +116,8 @@ bool rover_cmd_mix_twist(float lin, float ang, float yaw_rate, float dt, bool so
     r = turn;
   } else {
     float max_turn = fminf(0.06f, fabsf(v) * 0.45f);
-    if (max_turn < 0.03f) {
-      max_turn = 0.03f;
+    if (max_turn < 0.012f) {
+      max_turn = 0.012f;
     }
     if (fabsf(turn) > max_turn) {
       turn = (turn > 0.0f) ? max_turn : -max_turn;
