@@ -17,6 +17,10 @@ uint32_t g_roam_count = 0;
 uint32_t g_last_check_ms = 0;
 uint32_t g_last_roam_ms = 0;
 bool g_roam_suppress = false;
+volatile uint32_t g_scan_done = 0;
+uint32_t g_app_scans = 0;
+volatile uint32_t g_sta_disc = 0;
+bool g_evt_hooked = false;
 
 enum class ScanPhase : uint8_t { kIdle, kRunning };
 ScanPhase g_scan = ScanPhase::kIdle;
@@ -128,6 +132,13 @@ void rover_wifi_sta_common_setup(int tx_power_wifi_enum) {
     WiFi.setTxPower((wifi_power_t)tx_power_wifi_enum);
   }
   apply_assisted_roaming();
+  if (!g_evt_hooked) {
+    g_evt_hooked = true;
+    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { g_scan_done++; },
+                 ARDUINO_EVENT_WIFI_SCAN_DONE);
+    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { g_sta_disc++; },
+                 ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  }
 }
 
 void rover_wifi_roam_init(const char* ssid, const char* pass) {
@@ -171,6 +182,7 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
 
   g_scan_rssi_before = rssi;
   copy_current_bssid(g_scan_bssid_before);
+  g_app_scans++;
   const int rc = WiFi.scanNetworks(true, false);
   if (rc == -1) {
     g_scan = ScanPhase::kRunning;
@@ -184,4 +196,24 @@ uint32_t rover_wifi_roam_count() { return g_roam_count; }
 uint8_t rover_wifi_bssid_last_octet() {
   const uint8_t* b = WiFi.BSSID();
   return b ? b[5] : 0;
+}
+
+uint32_t rover_wifi_scan_done_count() { return g_scan_done; }
+uint32_t rover_wifi_app_scan_count() { return g_app_scans; }
+uint32_t rover_wifi_disconnect_count() { return g_sta_disc; }
+
+int rover_wifi_ps_mode() {
+  wifi_ps_type_t ps = WIFI_PS_NONE;
+  if (esp_wifi_get_ps(&ps) != ESP_OK) {
+    return -1;
+  }
+  return (int)ps;
+}
+
+int rover_wifi_rm_btm_bits() {
+  wifi_config_t cfg{};
+  if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+    return -1;
+  }
+  return (cfg.sta.rm_enabled ? 1 : 0) | (cfg.sta.btm_enabled ? 2 : 0);
 }
