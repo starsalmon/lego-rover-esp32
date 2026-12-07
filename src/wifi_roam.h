@@ -26,3 +26,11 @@ void rover_wifi_roam_tick(uint32_t now_ms);
 uint32_t rover_wifi_roam_count();
 /** Last octet of current BSSID, or 0 if unknown. */
 uint8_t rover_wifi_bssid_last_octet();
+/** Diagnostics: SCAN_DONE events (any source), app roam scans started, STA disconnects. */
+uint32_t rover_wifi_scan_done_count();
+uint32_t rover_wifi_app_scan_count();
+uint32_t rover_wifi_disconnect_count();
+/** Current modem power-save mode (0 = WIFI_PS_NONE), -1 on error. */
+int rover_wifi_ps_mode();
+/** bit0 = 802.11k rm, bit1 = 802.11v btm as currently configured. */
+int rover_wifi_rm_btm_bits();

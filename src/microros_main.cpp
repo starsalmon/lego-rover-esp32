@@ -165,7 +165,7 @@ static rcl_subscription_t sonar_cal_sweep_sub;
 static rcl_publisher_t imu_pub;
 static rcl_publisher_t drive_diag_pub;
 static std_msgs__msg__String drive_diag_msg;
-static char drive_diag_buf[512];
+static char drive_diag_buf[768];
 static uint32_t imu_retry_count = 0;
 static uint32_t tick_pub_count = 0;
 static rcl_publisher_t bump_pub;
@@ -2611,11 +2611,13 @@ void loop() {
         const int now_ms_i = (int)millis();
         const int m = snprintf(drive_diag_buf + n, sizeof(drive_diag_buf) - n,
 #if defined(ROVER_MICROROS_WIFI)
-               " bssid=%02X roams=%lu"
+               " bssid=%02X roams=%lu ch=%d scans=%lu/%lu wdisc=%lu ps=%d kv=%d"
 #endif
                " estop=%d batcrit=%d sblk=%ld ses=%d lin=%.2f ang=%.2f tgt=%.2f/%.2f cur=%.2f/%.2f stalls=%lu bumps=%lu cmds=%lu drop=%lu",
 #if defined(ROVER_MICROROS_WIFI)
-               rover_wifi_bssid_last_octet(), (unsigned long)rover_wifi_roam_count(),
+               rover_wifi_bssid_last_octet(), (unsigned long)rover_wifi_roam_count(), (int)WiFi.channel(),
+               (unsigned long)rover_wifi_scan_done_count(), (unsigned long)rover_wifi_app_scan_count(),
+               (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits(),
 #endif
 #ifdef ROVER_TDISPLAY_S3
                (int)estop.active(), (int)battery.critical(),
