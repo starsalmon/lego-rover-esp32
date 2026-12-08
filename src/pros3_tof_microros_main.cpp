@@ -171,7 +171,7 @@ rcl_publisher_t tof_status_pub;
 rcl_publisher_t rear_sectors_pub;
 std_msgs__msg__Float32MultiArray rear_sectors_msg;
 float rear_sectors_data[3];
-// /rover/tof/status: [0..1] legacy (unused), [2] pca_ok, [11] sonar slot → lidar rear ok.
+// /rover/tof/status: [0] L8 watchdog re-inits, [1] legacy (unused), [2] pca_ok, [11] sonar slot → lidar rear ok.
 // /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo, roams]
 rcl_publisher_t tof_wifi_pub;
 std_msgs__msg__Float32MultiArray tof_wifi_msg;
@@ -530,7 +530,28 @@ float zone_m(const VL53L8CX_ResultsData& d, uint8_t z) {
   return static_cast<float>(mm) * 0.001f;
 }
 
+// L8 frame watchdog: the VL53L8CX can stop producing frames while still answering I2C (seen 2026-12-08:
+// frames froze at 2343, no poll errors). No new frame for 2 s while "ok" -> stop + full re-init, at most every 5 s.
+uint32_t g_l8_restarts = 0;
+uint32_t g_l8_restart_ms = 0;
+bool begin_l8();
+void l8_watchdog(uint32_t now) {
+  const uint32_t last = g_l8_sample_ms ? g_l8_sample_ms : g_l8_restart_ms;
+  if (!last || now - last < 2000U || (g_l8_restart_ms && now - g_l8_restart_ms < 5000U)) {
+    return;
+  }
+  g_l8_restart_ms = now | 1;
+  g_l8_restarts++;
+  Serial.printf("[l8] no frame for %lu ms: re-init #%lu\n", (unsigned long)(now - last), (unsigned long)g_l8_restarts);
+  if (g_l8_ok) {
+    (void)g_l8.stop_ranging();
+  }
+  g_l8_sample_ms = 0;
+  begin_l8();
+}
+
 void poll_l8() {
+  l8_watchdog(millis());
   if (!g_l8_ok) {
     return;
   }
@@ -1067,7 +1088,7 @@ void publish_sensors(uint32_t now) {
     }
   }
 
-  tof_status_data[0] = -1.0f;
+  tof_status_data[0] = static_cast<float>(g_l8_restarts);   // L8 watchdog re-inits since boot
   tof_status_data[1] = -1.0f;
   tof_status_data[2] = g_pca_ok ? 1.0f : 0.0f;
   // [3] IR TX frames sent, [4] IR RX edges, [5] RMT ok
