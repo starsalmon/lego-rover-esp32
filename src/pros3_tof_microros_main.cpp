@@ -31,6 +31,9 @@
 #ifndef ROVER_UROS_PING_MISS        // consecutive missed pings before agent lost
 #define ROVER_UROS_PING_MISS 1
 #endif
+#ifndef ROVER_UROS_NO_SESSION_RESTART_S   // link up, no session this long => restart (reboot to a clean state); 0 = never
+#define ROVER_UROS_NO_SESSION_RESTART_S 120
+#endif
 #ifndef ROVER_UROS_PING_MS
 #define ROVER_UROS_PING_MS 100
 #endif
@@ -230,6 +233,10 @@ float tof_l8_cols_data[8];
 std_msgs__msg__Int32 ir_detected_msg;
 
 bool entities_ok = false;
+// support_ok: rclc_support_init succeeded (a session + transport exist) even if a later entity failed. destroy_entities must tear that
+// partial state down too: skipping it leaked the session, node and rmw pool slots, so every later rclc_support_init / publisher init failed
+// locally (no traffic to the agent) while the board kept answering pings and never reconnected (run l, 17:36).
+bool support_ok = false;
 bool uros_wifi_transport_ok = false;
 IPAddress g_agent_ip;
 
@@ -238,11 +245,14 @@ RosState ros_state = RosState::kWaitAgent;
 Pros3StatusLed g_status_led;
 bool g_had_agent_session = false;
 
+int g_create_fail_line = 0;   // __LINE__ of the last failed rcl call in create_entities (0 = none)
 #define RCCHECK(fn)                \
   {                                \
     rcl_ret_t rccheck_ret = (fn);  \
-    if (rccheck_ret != RCL_RET_OK) \
+    if (rccheck_ret != RCL_RET_OK) { \
+      g_create_fail_line = __LINE__; \
       return false;               \
+    }                              \
   }
 #define RCSOFTCHECK(fn) (void)(fn)
 
@@ -720,7 +730,9 @@ void on_servo_angle(const void* msgin) {
 
 bool create_entities() {
   allocator = rcl_get_default_allocator();
+  g_create_fail_line = 0;
   RCCHECK(rclc_support_init(&support, 0, NULL, &allocator));
+  support_ok = true;
   RCCHECK(rclc_node_init_default(&node, "lego_rover_tof", "", &support));
 
   RCCHECK(rclc_publisher_init_best_effort(
@@ -851,34 +863,43 @@ bool create_entities() {
   return true;
 }
 
+// Teardown never skips a fini (a skipped fini leaks an rmw pool slot) and never waits for a dead agent (destroy timeout 0), as the drive board.
+#define UROS_FINI(fn) { rcl_ret_t rc_fini = (fn); (void)rc_fini; }
 void destroy_entities() {
-  if (!entities_ok) {
+  if (!entities_ok && !support_ok) {
     return;
   }
-  RCSOFTCHECK(rclc_executor_fini(&executor));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_left_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_right_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_front_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_front_left_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_front_right_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_l8_cols_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_l8_grid_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&rear_sectors_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_status_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&tof_wifi_pub, &node));
-  RCSOFTCHECK(rcl_subscription_fini(&servo_angle_sub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&ir_detected_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&scan_pub, &node));
-  RCSOFTCHECK(rcl_publisher_fini(&lidar_diag_pub, &node));
-  RCSOFTCHECK(rcl_node_fini(&node));
-  rclc_support_fini(&support);
   entities_ok = false;
+  rmw_context_t* rmw_context = rcl_context_get_rmw_context(&support.context);
+  (void)rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0);
+  UROS_FINI(rclc_executor_fini(&executor));
+  UROS_FINI(rcl_publisher_fini(&tof_left_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_right_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_front_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_front_left_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_front_right_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_l8_cols_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_l8_grid_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&rear_sectors_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_status_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&tof_wifi_pub, &node));
+  UROS_FINI(rcl_subscription_fini(&servo_angle_sub, &node));
+  UROS_FINI(rcl_publisher_fini(&ir_detected_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&scan_pub, &node));
+  UROS_FINI(rcl_publisher_fini(&lidar_diag_pub, &node));
+  UROS_FINI(rcl_node_fini(&node));
+  UROS_FINI(rclc_support_fini(&support));
+  entities_ok = false;
+  support_ok = false;
 }
 
 uint32_t g_diag_disc = 0, g_diag_up = 0, g_diag_lost = 0, g_diag_miss = 0;
 uint8_t g_diag_last_reason = 0;
 int g_rssi_min = 0, g_rssi_max = -127;
 uint8_t g_ping_miss = 0;
+uint32_t g_connect_retry_ms = 0, g_diag_create_fail = 0;
+uint32_t g_agent_seen_ms = 0;         // last time the agent answered a ping while waiting
+uint32_t g_no_session_since_ms = 0;   // 0 = connected (or link down); else when the session was last lost on a working link
 
 const char* reset_reason_str(esp_reset_reason_t r) {
   switch (r) {
@@ -976,9 +997,25 @@ void handle_ros_state() {
     }
     if (!rover_wifi_link_up() && ros_state == RosState::kWaitAgent) return;
   }
+  {   // last resort: link up but no micro-ROS session for ROVER_UROS_NO_SESSION_RESTART_S (the agent is reachable but the state machine cannot recover): restart the board
+    const uint32_t n = millis();
+    if (ros_state == RosState::kConnected || !rover_wifi_link_up()) {
+      g_no_session_since_ms = 0;
+    } else if (g_no_session_since_ms == 0) {
+      g_no_session_since_ms = n ? n : 1;
+    } else if (ROVER_UROS_NO_SESSION_RESTART_S > 0 && g_agent_seen_ms != 0 && (n - g_agent_seen_ms) < 10000UL &&
+               (n - g_no_session_since_ms) > ROVER_UROS_NO_SESSION_RESTART_S * 1000UL) {
+      Serial.printf("[diag %lu] no micro-ROS session for %u s on a working link: restarting\n", (unsigned long)n,
+                    (unsigned)ROVER_UROS_NO_SESSION_RESTART_S);
+      delay(100);
+      ESP.restart();
+    }
+  }
   switch (ros_state) {
     case RosState::kWaitAgent:
+      if ((int32_t)(millis() - g_connect_retry_ms) < 0) break;   // back off after a failed create
       if (rmw_uros_ping_agent(100, 1) == RMW_RET_OK) {
+        g_agent_seen_ms = millis() ? millis() : 1;
         ros_state = RosState::kConnect;
       }
       break;
@@ -992,7 +1029,12 @@ void handle_ros_state() {
         Serial.printf("[diag %lu] UROS_UP #%lu micro-ROS connected (lego_rover_tof)\n",
                       (unsigned long)millis(), (unsigned long)g_diag_up);
       } else {
-        destroy_entities();
+        g_diag_create_fail++;
+        Serial.printf("[diag %lu] create_entities failed at line %d (#%lu) wifi=%d rssi=%d heap=%u: tearing down\n",
+                      (unsigned long)millis(), g_create_fail_line, (unsigned long)g_diag_create_fail,
+                      (int)WiFi.status(), WiFi.RSSI(), (unsigned)ESP.getFreeHeap());
+        destroy_entities();               // also the partial session (support_ok), never leaked
+        g_connect_retry_ms = millis() + 1000;
         ros_state = RosState::kWaitAgent;
       }
       break;
