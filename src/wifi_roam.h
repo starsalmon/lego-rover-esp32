@@ -119,6 +119,18 @@ int rover_wifi_link_bad_samples();
 /** Link-quality roams done / link-quality scans started. */
 uint32_t rover_wifi_qroam_count();
 uint32_t rover_wifi_qscan_count();
+/** Last app scan: same-SSID APs seen (-1 none yet, <=0 empty/failed), the current BSSID's RSSI measured by that scan
+ *  (-127 = not seen), strongest other same-SSID BSSID last octet + RSSI, result ('R' roamed, 'N' none qualified,
+ *  'E' empty, 'P' prefer), age in s (-1 = never). Roam decisions compare candidates against the scan-measured RSSI. */
+int rover_wifi_last_scan_n();
+int rover_wifi_last_scan_cur_rssi();
+uint8_t rover_wifi_last_scan_best_octet();
+int rover_wifi_last_scan_best_rssi();
+char rover_wifi_last_scan_result();
+int32_t rover_wifi_last_scan_age_s();
+/** Seconds WiFi.RSSI() (association record) has returned the same value; a frozen value on a bad link forces a re-join. */
+uint32_t rover_wifi_rssi_same_s();
+uint32_t rover_wifi_stale_rejoins();
 /** Last roam: why ('R' rssi, 'Q' link quality, 'P' debug prefer, '-' none), BSSID last octets, age (s). */
 char rover_wifi_last_roam_why();
 uint8_t rover_wifi_last_roam_from();

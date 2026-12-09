@@ -2702,6 +2702,14 @@ void loop() {
                rover_wifi_last_roam_to(), ra == 0xFFFFFFFFu ? -1L : (long)ra);
         if (m > 0) n += m;
       }
+      pub_diag(n);
+      // part=w: last roam scan (same-SSID APs, current AP as measured by the scan, best other AP) and RSSI staleness.
+      n = snprintf(drive_diag_buf, sizeof(drive_diag_buf),
+               "part=w t=%lu rssi_live=%d ra=%d rsame=%lu srj=%lu sn=%d scur=%d sbest=%02X sbr=%d sres=%c sage=%ld",
+               (unsigned long)now, WiFi.RSSI(), rover_wifi_roam_rssi_avg(), (unsigned long)rover_wifi_rssi_same_s(),
+               (unsigned long)rover_wifi_stale_rejoins(), rover_wifi_last_scan_n(), rover_wifi_last_scan_cur_rssi(),
+               rover_wifi_last_scan_best_octet(), rover_wifi_last_scan_best_rssi(), rover_wifi_last_scan_result(),
+               (long)rover_wifi_last_scan_age_s());
 #endif
       pub_diag(n);
       // part=d: drive state, wheel commands (rover_odom reads tgt/cur + ps4_man from this line), ticks, PS4.

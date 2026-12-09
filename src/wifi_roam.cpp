@@ -47,6 +47,25 @@ uint32_t g_last_roam_evt_ms = 0;
 struct BadAp { uint8_t b[6]; uint32_t until_ms; };
 BadAp g_bad_ap[4] = {};        // APs we left for bad link quality: soft RSSI penalty for a few minutes
 int g_scan_rssi_before = 0;
+// Last app scan, for decisions and diag: same-SSID APs seen, the current BSSID's RSSI measured by that scan
+// (live, unlike the association record WiFi.RSSI() reads, which froze at -65 after a re-join in run l/m),
+// strongest other same-SSID BSSID, and the outcome.
+int g_ls_n = -1, g_ls_cur = -127, g_ls_best_rssi = -127;
+uint8_t g_ls_best_oct = 0;
+char g_ls_res = '-';           // R roamed, N no AP qualified, E scan empty/failed, P prefer, '-' none yet
+uint32_t g_ls_ms = 0;
+// Stale association RSSI: WiFi.RSSI() unchanged for this many 1 s samples while the link is bad =>
+// force a fresh scan+join (the link manager then picks the strongest BSSID).
+int g_rssi_last = 0;
+uint32_t g_rssi_same_n = 0;
+uint32_t g_stale_rejoins = 0;
+uint32_t g_stale_rejoin_ms = 0;
+#ifndef ROVER_WIFI_RSSI_STALE_S
+#define ROVER_WIFI_RSSI_STALE_S 120U
+#endif
+#ifndef ROVER_WIFI_STALE_REJOIN_MIN_MS
+#define ROVER_WIFI_STALE_REJOIN_MIN_MS 300000U
+#endif
 uint8_t g_scan_bssid_before[6] = {0};
 
 void copy_current_bssid(uint8_t out[6]) {
@@ -354,6 +373,31 @@ void link_tick(uint32_t now) {
   }
 }
 
+void record_scan(int n, const uint8_t cur[6], uint32_t now_ms) {
+  g_ls_ms = now_ms | 1;
+  g_ls_n = 0; g_ls_cur = -127; g_ls_best_rssi = -127; g_ls_best_oct = 0;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != g_ssid) continue;
+    const uint8_t* b = WiFi.BSSID(i);
+    if (!b) continue;
+    g_ls_n++;
+    const int r = WiFi.RSSI(i);
+    if (bssid_same(b, cur)) {
+      if (r > g_ls_cur) g_ls_cur = r;
+    } else if (r > g_ls_best_rssi) {
+      g_ls_best_rssi = r; g_ls_best_oct = b[5];
+    }
+  }
+  Serial.printf("[wifi] scan: %d same-SSID APs, current %02X %d dBm (assoc %d), best other %02X %d dBm\n", g_ls_n, cur[5],
+                g_ls_cur, WiFi.RSSI(), g_ls_best_oct, g_ls_best_rssi);
+}
+
+// Current AP RSSI for roam decisions: the value the same scan measured (apples to apples with the
+// candidates); the association record only when the scan did not see the current BSSID.
+int current_rssi_for_roam(int fallback) {
+  return g_ls_cur > -127 ? g_ls_cur : fallback;
+}
+
 void finish_scan_and_maybe_roam(uint32_t now_ms) {
   const int n = WiFi.scanComplete();
   g_scan = ScanPhase::kIdle;
@@ -361,6 +405,7 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
   const bool quality = g_scan_quality;
   g_scan_quality = false;
   if (n <= 0) {
+    g_ls_ms = now_ms | 1; g_ls_n = n; g_ls_res = 'E';
     if (n >= 0) {
       WiFi.scanDelete();
     }
@@ -368,6 +413,8 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
     return;
   }
 
+  record_scan(n, g_scan_bssid_before, now_ms);
+  g_ls_res = 'N';
   int best_idx = -1;
   int best_rssi = -127;
   if (g_scan_prefer) {   // debug prefer: take the requested BSSID if seen, whatever its RSSI
@@ -390,7 +437,7 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
   } else if (quality) {
   // Link-quality roam: the current AP has been dropping/stalling traffic. Move to another AP that is
   // within ROVER_WIFI_QROAM_WITHIN_DB of the current one or stronger (after its bad-AP penalty).
-  const int current_rssi = WiFi.RSSI() < 0 ? WiFi.RSSI() : (int)lroundf(g_rssi_avg);
+  const int current_rssi = current_rssi_for_roam(WiFi.RSSI() < 0 ? WiFi.RSSI() : (int)lroundf(g_rssi_avg));
   int best_eff = -127;
   for (int i = 0; i < n; i++) {
     if (WiFi.SSID(i) != g_ssid) continue;
@@ -413,7 +460,7 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
   } else {
   // Roam only when the current AP is weak (smoothed < trigger) and another is clearly better:
   // >= HYSTERESIS dB above the smoothed current RSSI, not blocked. Plus MIN_INTERVAL between roams: no flapping.
-  const int current_rssi = (int)lroundf(g_rssi_avg);
+  const int current_rssi = current_rssi_for_roam((int)lroundf(g_rssi_avg));
 
   for (int i = 0; i < n; i++) {
     if (WiFi.SSID(i) != g_ssid) {
@@ -446,6 +493,7 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
     return;
   }
   const char why = g_prefer_roam_now ? 'P' : (quality ? 'Q' : 'R');
+  g_ls_res = why == 'P' ? 'P' : 'R';
   g_prefer_roam_now = false;
   g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;
 
@@ -566,6 +614,20 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     g_rssi_sample_ms = now_ms;
     const int r = WiFi.RSSI();
     if (r < 0) g_rssi_avg = (g_rssi_avg == 0) ? (float)r : g_rssi_avg * 0.8f + (float)r * 0.2f;   // ~5 s EMA
+    if (r == g_rssi_last) g_rssi_same_n++; else { g_rssi_same_n = 0; g_rssi_last = r; }
+  }
+  // Frozen association RSSI on a bad link: the radio's view of this AP is stale. Drop it and let the link
+  // manager scan and join the strongest BSSID (skipping its fast path back to this one).
+  if (g_rssi_same_n >= ROVER_WIFI_RSSI_STALE_S && bad_recent(now_ms) >= ROVER_WIFI_QBAD_N &&
+      (!g_stale_rejoin_ms || (now_ms - g_stale_rejoin_ms) >= ROVER_WIFI_STALE_REJOIN_MIN_MS)) {
+    g_stale_rejoin_ms = now_ms | 1;
+    g_stale_rejoins++;
+    Serial.printf("[wifi] RSSI stuck at %d for %lus on a bad link: re-joining via scan\n", g_rssi_last,
+                  (unsigned long)g_rssi_same_n);
+    g_rssi_same_n = 0;
+    g_good_set = false;
+    WiFi.disconnect(false);
+    return;
   }
   // Link-quality trigger: enough bad health samples in the window, after the minimum dwell on this AP,
   // rate-limited (backs off when no acceptable AP is found). Healthy links never scan here.
@@ -673,6 +735,14 @@ void rover_wifi_link_gap(uint32_t gap_ms) {
 }
 int rover_wifi_link_bad_samples() { return bad_recent(millis()); }
 uint32_t rover_wifi_qroam_count() { return g_qroam_count; }
+int rover_wifi_last_scan_n() { return g_ls_n; }
+int rover_wifi_last_scan_cur_rssi() { return g_ls_cur; }
+uint8_t rover_wifi_last_scan_best_octet() { return g_ls_best_oct; }
+int rover_wifi_last_scan_best_rssi() { return g_ls_best_rssi; }
+char rover_wifi_last_scan_result() { return g_ls_res; }
+int32_t rover_wifi_last_scan_age_s() { return g_ls_ms ? (int32_t)((millis() - g_ls_ms) / 1000U) : -1; }
+uint32_t rover_wifi_rssi_same_s() { return g_rssi_same_n; }
+uint32_t rover_wifi_stale_rejoins() { return g_stale_rejoins; }
 uint32_t rover_wifi_qscan_count() { return g_qscan_count; }
 char rover_wifi_last_roam_why() { return g_last_why; }
 uint8_t rover_wifi_last_roam_from() { return g_last_from; }
