@@ -18,6 +18,49 @@
 #define ROVER_WIFI_ROAM_MIN_INTERVAL_MS (30000U)
 #endif
 
+// App roam scans visit all 13 channels; shorter per-channel dwell keeps the off-channel time ~1.5 s.
+#ifndef ROVER_WIFI_ROAM_SCAN_MS_PER_CH
+#define ROVER_WIFI_ROAM_SCAN_MS_PER_CH (110U)
+#endif
+
+/* ---- Link-quality roaming (2026-12-09) ------------------------------------------------------
+ * RSSI alone missed the real failure: on one AP the boards stalled for seconds at -50 dBm while the
+ * other AP was clean in the same rooms. Each board feeds the link-health signal it already has
+ * (agent ping result, micro-ROS session loss, publish stalls >= 1 s, gateway ping on the cam) into
+ * rover_wifi_link_quality()/rover_wifi_link_gap(). When QBAD_N bad samples land inside QBAD_WINDOW
+ * (and the board has dwelt QROAM_DWELL on this AP), one app scan runs; if another AP is within
+ * QROAM_WITHIN_DB of the current RSSI or stronger, the board roams there and the AP it left gets a
+ * BAD_AP_PENALTY_DB soft penalty for BAD_AP_MS (all roam/join choices subtract it), so it does not
+ * flap back. Fruitless quality scans back off QSCAN_MIN -> QSCAN_MAX. Samples taken during/just after
+ * an app scan or a join are ignored. A healthy link never scans or drops. */
+#ifndef ROVER_WIFI_QBAD_N
+#define ROVER_WIFI_QBAD_N (4)
+#endif
+#ifndef ROVER_WIFI_QBAD_WINDOW_MS
+#define ROVER_WIFI_QBAD_WINDOW_MS (15000U)
+#endif
+#ifndef ROVER_WIFI_QGAP_MS
+#define ROVER_WIFI_QGAP_MS (1000U)
+#endif
+#ifndef ROVER_WIFI_QROAM_WITHIN_DB
+#define ROVER_WIFI_QROAM_WITHIN_DB (5)
+#endif
+#ifndef ROVER_WIFI_QROAM_DWELL_MS
+#define ROVER_WIFI_QROAM_DWELL_MS (60000U)
+#endif
+#ifndef ROVER_WIFI_QSCAN_MIN_MS
+#define ROVER_WIFI_QSCAN_MIN_MS (30000U)
+#endif
+#ifndef ROVER_WIFI_QSCAN_MAX_MS
+#define ROVER_WIFI_QSCAN_MAX_MS (120000U)
+#endif
+#ifndef ROVER_WIFI_BAD_AP_MS
+#define ROVER_WIFI_BAD_AP_MS (300000U)
+#endif
+#ifndef ROVER_WIFI_BAD_AP_PENALTY_DB
+#define ROVER_WIFI_BAD_AP_PENALTY_DB (10)
+#endif
+
 /** STA policy shared by drive + Pro S3: scan/sort, PS off, optional 802.11k/v. */
 void rover_wifi_sta_common_setup(int tx_power_wifi_enum);
 /** Call once after WiFi.mode(WIFI_STA) with the rover SSID credentials. */
@@ -66,3 +109,18 @@ uint8_t rover_wifi_link_last_reason();
 uint32_t rover_wifi_link_attempts();
 /** Diagnostic: drop the association now; the manager re-joins by itself. */
 void rover_wifi_link_test_drop();
+
+/** Link-health sample from the board's own check (agent ping, gateway ping): false = missed/late. */
+void rover_wifi_link_quality(bool good);
+/** Traffic stall of gap_ms (publish/session); >= ROVER_WIFI_QGAP_MS counts as one bad sample. */
+void rover_wifi_link_gap(uint32_t gap_ms);
+/** Bad samples inside the current window. */
+int rover_wifi_link_bad_samples();
+/** Link-quality roams done / link-quality scans started. */
+uint32_t rover_wifi_qroam_count();
+uint32_t rover_wifi_qscan_count();
+/** Last roam: why ('R' rssi, 'Q' link quality, 'P' debug prefer, '-' none), BSSID last octets, age (s). */
+char rover_wifi_last_roam_why();
+uint8_t rover_wifi_last_roam_from();
+uint8_t rover_wifi_last_roam_to();
+uint32_t rover_wifi_last_roam_age_s();

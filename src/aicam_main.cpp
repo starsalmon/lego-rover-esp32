@@ -20,6 +20,13 @@
 #include "aicam_whistle.h"
 #include "rover_ota.h"
 #include "rover_pins_aicam.h"
+#include "wifi_roam.h"
+
+#include <ping/ping_sock.h>
+
+#ifndef ROVER_WIFI_PASS
+#define ROVER_WIFI_PASS ""
+#endif
 
 #ifndef ROVER_CAM_HOSTNAME
 #define ROVER_CAM_HOSTNAME "rover-cam"
@@ -538,7 +545,7 @@ esp_err_t h_ir(httpd_req_t *req) {
 }
 
 esp_err_t h_status(httpd_req_t *req) {
-  char b[1100];
+  char b[1400];
   int expo_now = -1, gain_now = -1, vts = -1;
   if (sensor_t *s = esp_camera_sensor_get()) {
     expo_now = ((s->get_reg(s, 0x3500, 0xFF) & 0x0F) << 12) | (s->get_reg(s, 0x3501, 0xFF) << 4) |
@@ -552,14 +559,22 @@ esp_err_t h_status(httpd_req_t *req) {
            "\"contrast\":%d,\"saturation\":%d,\"hmirror\":%d,\"vflip\":%d,\"ir\":%d,\"frames\":%lu,"
            "\"night_frames\":%d,\"stream_clients\":%d,\"reset_reason\":%d,\"rssi\":%d,\"heap\":%u,\"psram\":%u,\"uptime_s\":%lu,\"night\":%d,\"night_expo\":%d,"
            "\"night_gain\":%d,\"night_ae\":%d,\"expo_now\":%d,\"gain_now\":%d,\"vts\":%d,"
-           "\"als_ok\":%d,\"als_part\":%d,\"lux\":%.1f,\"als_auto\":%d,\"profile\":\"%s\",\"lux_night\":%d,\"lux_day\":%d,\"ir_offset\":%.1f}",
+           "\"als_ok\":%d,\"als_part\":%d,\"lux\":%.1f,\"als_auto\":%d,\"profile\":\"%s\",\"lux_night\":%d,\"lux_day\":%d,\"ir_offset\":%.1f,"
+           "\"bssid\":\"%02X\",\"ch\":%d,\"rssi_avg\":%d,\"roams\":%lu,\"qroams\":%lu,\"qscans\":%lu,\"lq\":%d,"
+           "\"lr\":\"%c\",\"lr_from\":\"%02X\",\"lr_to\":\"%02X\",\"lr_age_s\":%ld,\"wdisc\":%lu,\"wepoch\":%lu}",
            g_cam_ok, g_set.framesize, g_set.quality, g_set.aec, g_set.aec_value, g_set.aec2,
            g_set.ae_level, g_set.agc, g_set.agc_gain, g_set.gainceiling, g_set.awb, g_set.brightness,
            g_set.contrast, g_set.saturation, g_set.hmirror, g_set.vflip, g_ir_on,
            static_cast<unsigned long>(g_frames), g_set.night_frames, g_stream_clients, static_cast<int>(esp_reset_reason()), WiFi.RSSI(), ESP.getFreeHeap(), ESP.getFreePsram(),
            static_cast<unsigned long>(millis() / 1000), g_set.night, g_set.night_expo,
            g_set.night_gain, g_set.night_ae, expo_now, gain_now, vts,
-           g_als_ok, g_als_part, g_lux, g_set.als_auto, g_is_night ? "night" : "day", g_set.lux_night, g_set.lux_day, g_ir_offset);
+           g_als_ok, g_als_part, g_lux, g_set.als_auto, g_is_night ? "night" : "day", g_set.lux_night, g_set.lux_day, g_ir_offset,
+           rover_wifi_bssid_last_octet(), static_cast<int>(WiFi.channel()), rover_wifi_roam_rssi_avg(),
+           static_cast<unsigned long>(rover_wifi_roam_count()), static_cast<unsigned long>(rover_wifi_qroam_count()),
+           static_cast<unsigned long>(rover_wifi_qscan_count()), rover_wifi_link_bad_samples(),
+           rover_wifi_last_roam_why(), rover_wifi_last_roam_from(), rover_wifi_last_roam_to(),
+           rover_wifi_last_roam_age_s() == 0xFFFFFFFFu ? -1L : static_cast<long>(rover_wifi_last_roam_age_s()),
+           static_cast<unsigned long>(rover_wifi_disconnect_count()), static_cast<unsigned long>(rover_wifi_link_epoch()));
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_sendstr(req, b);
@@ -607,6 +622,37 @@ void start_http() {
                 WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
 }
 
+// Link health for roaming: 1 Hz ICMP ping to the gateway (lwIP esp_ping). A reply within
+// 500 ms is a good sample, a timeout is a bad one (wifi_roam link-quality roaming).
+esp_ping_handle_t g_ping = nullptr;
+
+void ping_ok(esp_ping_handle_t, void *) { rover_wifi_link_quality(true); }
+void ping_lost(esp_ping_handle_t, void *) { rover_wifi_link_quality(false); }
+
+void link_ping_start() {
+  if (g_ping) return;
+  const IPAddress gw = WiFi.gatewayIP();
+  if (static_cast<uint32_t>(gw) == 0) return;
+  esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+  cfg.target_addr.type = IPADDR_TYPE_V4;
+  cfg.target_addr.u_addr.ip4.addr = static_cast<uint32_t>(gw);
+  cfg.count = ESP_PING_COUNT_INFINITE;
+  cfg.interval_ms = 1000;
+  cfg.timeout_ms = 500;
+  cfg.data_size = 16;
+  cfg.task_stack_size = 3072;
+  cfg.task_prio = 1;
+  esp_ping_callbacks_t cbs = {};
+  cbs.on_ping_success = ping_ok;
+  cbs.on_ping_timeout = ping_lost;
+  if (esp_ping_new_session(&cfg, &cbs, &g_ping) == ESP_OK) {
+    esp_ping_start(g_ping);
+    Serial.printf("link ping -> gateway %s\n", gw.toString().c_str());
+  } else {
+    g_ping = nullptr;
+  }
+}
+
 }  // namespace
 
 void setup() {
@@ -623,15 +669,25 @@ void setup() {
   audio_begin();
   whistle_begin();
 
-  g_ota.begin(ROVER_CAM_HOSTNAME);  // starts Wi-Fi STA (credentials from platformio_private.ini)
-  WiFi.setAutoReconnect(true);
+  // Wi-Fi: shared rover link manager (strongest-AP join, re-join on loss, RSSI + link-quality roaming).
+  // TX power stays at the driver default (0 = do not set).
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(ROVER_CAM_HOSTNAME);
+  rover_wifi_sta_common_setup(0);
+  rover_wifi_roam_init(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
+  rover_wifi_link_begin();
+  g_ota.beginConnected(ROVER_CAM_HOSTNAME);  // OTA binds/rebinds whenever the link is up
 }
 
 void loop() {
   static bool http_started = false;
   static uint32_t last_blink = 0;
+  rover_wifi_roam_set_suppress(g_ota.busy());   // no roam scans mid-upload
+  rover_wifi_roam_tick(millis());
   g_ota.tick();
   if (!g_ota.busy()) als_tick();
+  if (WiFi.status() == WL_CONNECTED) link_ping_start();
   if (!http_started && WiFi.status() == WL_CONNECTED) {
     WiFi.setSleep(false);
     start_http();

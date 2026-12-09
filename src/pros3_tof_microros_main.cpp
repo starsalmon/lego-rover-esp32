@@ -172,10 +172,12 @@ rcl_publisher_t rear_sectors_pub;
 std_msgs__msg__Float32MultiArray rear_sectors_msg;
 float rear_sectors_data[3];
 // /rover/tof/status: [0] L8 watchdog re-inits, [1] legacy (unused), [2] pca_ok, [11] sonar slot → lidar rear ok.
-// /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo, roams]
+// /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo, roams,
+//                   qroams, qscans, bad_samples, last_roam_why (0 none, 1 rssi, 2 quality, 3 prefer),
+//                   last_roam_from_lo, last_roam_age_s (-1 none)]
 rcl_publisher_t tof_wifi_pub;
 std_msgs__msg__Float32MultiArray tof_wifi_msg;
-float tof_wifi_data[9];
+float tof_wifi_data[15];
 std_msgs__msg__Float32MultiArray tof_status_msg;
 float tof_status_data[16];
 // L8 diag: frames read, poll errors, valid zones / zones with no target in last frame, most common target_status
@@ -765,8 +767,8 @@ bool create_entities() {
   tof_wifi_msg.layout.dim.capacity = 0;
   tof_wifi_msg.layout.data_offset = 0;
   tof_wifi_msg.data.data = tof_wifi_data;
-  tof_wifi_msg.data.size = 9;
-  tof_wifi_msg.data.capacity = 9;
+  tof_wifi_msg.data.size = 15;
+  tof_wifi_msg.data.capacity = 15;
   RCCHECK(rclc_subscription_init_default(
       &servo_angle_sub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
       "rover/servo/angle"));
@@ -1000,7 +1002,9 @@ void handle_ros_state() {
         const uint32_t n = millis();
         if ((n - last_ping_ms) >= 500) {   // ping 2 Hz instead of every loop
           last_ping_ms = n;
-          if (rmw_uros_ping_agent(ROVER_UROS_PING_MS, 1) != RMW_RET_OK) {
+          const bool pong = (rmw_uros_ping_agent(ROVER_UROS_PING_MS, 1) == RMW_RET_OK);
+          rover_wifi_link_quality(pong);   // agent ping = link-health sample for link-quality roaming
+          if (!pong) {
             g_ping_miss++;
             g_diag_miss++;
           } else {
@@ -1014,6 +1018,7 @@ void handle_ros_state() {
                       (unsigned long)millis(), (unsigned long)g_diag_lost,
                       (unsigned)g_ping_miss, (int)WiFi.status(), WiFi.RSSI());
         g_ping_miss = 0;
+        rover_wifi_link_quality(false);   // session lost on an associated link
         destroy_entities();
         ros_state = RosState::kWaitAgent;
       } else {
@@ -1314,6 +1319,16 @@ void loop() {
       tof_wifi_data[6] = txq / 4.0f;
       tof_wifi_data[7] = (float)rover_wifi_bssid_last_octet();
       tof_wifi_data[8] = (float)rover_wifi_roam_count();
+      tof_wifi_data[9] = (float)rover_wifi_qroam_count();
+      tof_wifi_data[10] = (float)rover_wifi_qscan_count();
+      tof_wifi_data[11] = (float)rover_wifi_link_bad_samples();
+      {
+        const char w = rover_wifi_last_roam_why();
+        tof_wifi_data[12] = w == 'R' ? 1.0f : (w == 'Q' ? 2.0f : (w == 'P' ? 3.0f : 0.0f));
+        tof_wifi_data[13] = (float)rover_wifi_last_roam_from();
+        const uint32_t a = rover_wifi_last_roam_age_s();
+        tof_wifi_data[14] = a == 0xFFFFFFFFu ? -1.0f : (float)a;
+      }
       RCSOFTCHECK(rcl_publish(&tof_wifi_pub, &tof_wifi_msg, NULL));
     }
     Serial.printf("hb [%s] l8=%s front=%.2f sideL=%.2f sideR=%.2f rearL=%.2f rearC=%.2f rearR=%.2f "

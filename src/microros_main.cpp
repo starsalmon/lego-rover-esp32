@@ -1637,6 +1637,9 @@ static void handle_ros_state() {
       const uint32_t t = millis();
       const bool rx_recent =
           last_pi_traffic_ms != 0 && (t - last_pi_traffic_ms) < ROVER_UROS_RX_LIVE_MS;
+#if defined(ROVER_MICROROS_WIFI)
+      rover_wifi_link_quality(pong);   // agent ping = link-health sample for link-quality roaming
+#endif
       if (pong) {
         uros_ping_miss = 0;
         uros_ping_fail_streak = 0;
@@ -1656,6 +1659,9 @@ static void handle_ros_state() {
                       last_pi_traffic_ms ? (long)(t - last_pi_traffic_ms) : -1L, WiFi.RSSI());
         uros_ping_miss = 0;
         uros_ping_fail_streak = 0;
+#if defined(ROVER_MICROROS_WIFI)
+        rover_wifi_link_quality(false);   // session lost on an associated link
+#endif
         ros_state = RosState::kDisconnect;
       }
     }
@@ -1870,12 +1876,13 @@ static void imu_diag_task(void *param) {
       }
 
       bool do_motion = false;
+      bool imu_sent = false;
       // Brief uros_mu wait; best-effort publish must not block on reliable ACKs.
       // Only advance last_imu_pub after a successful publish (or when unconnected).
       if (uros_lock(pdMS_TO_TICKS(20))) {
         if (ros_state == RosState::kConnected && entities_ok) {
           rcl_ret_t imu_rc = rcl_publish(&imu_pub, &imu_msg, NULL);
-          (void)imu_rc;
+          imu_sent = (imu_rc == RCL_RET_OK);
           last_imu_pub = now;
           do_motion = true;
         } else {
@@ -1883,6 +1890,24 @@ static void imu_diag_task(void *param) {
         }
         uros_unlock();
       }
+#if defined(ROVER_MICROROS_WIFI)
+      {
+        // Publish stall >= 1 s on a live session (send failing or session lock held) = one bad
+        // link-health sample per stall, reported when it ends or every second while it lasts.
+        static uint32_t imu_ok_ms = 0, imu_gap_noted_ms = 0;
+        if (ros_state == RosState::kConnected && entities_ok) {
+          if (imu_sent || !imu_ok_ms) {
+            imu_ok_ms = now;
+            imu_gap_noted_ms = 0;
+          } else if (now - imu_ok_ms >= 1000U && (!imu_gap_noted_ms || now - imu_gap_noted_ms >= 1000U)) {
+            imu_gap_noted_ms = now;
+            rover_wifi_link_gap(now - imu_ok_ms);
+          }
+        } else {
+          imu_ok_ms = 0;
+        }
+      }
+#endif
       if (do_motion) {
         const float motor_l = fmaxf(fabsf(drv.tgt_left()), fabsf(drv.cur_left()));
         const float motor_r = fmaxf(fabsf(drv.tgt_right()), fabsf(drv.cur_right()));
@@ -2666,6 +2691,15 @@ void loop() {
                (unsigned long)rover_wifi_disconnect_count(), rover_wifi_ps_mode(), rover_wifi_rm_btm_bits(),
                (unsigned long)rover_wifi_link_epoch(), (unsigned)rover_wifi_link_last_reason(),
                (unsigned long)rover_wifi_link_attempts());
+        if (m > 0) n += m;
+      }
+      if (n >= 0 && n < DRIVE_DIAG_MAX) {
+        const uint32_t ra = rover_wifi_last_roam_age_s();
+        const int m = snprintf(drive_diag_buf + n, sizeof(drive_diag_buf) - n,
+               " qr=%lu qs=%lu lq=%d lr=%c%02X>%02X@%ld",
+               (unsigned long)rover_wifi_qroam_count(), (unsigned long)rover_wifi_qscan_count(),
+               rover_wifi_link_bad_samples(), rover_wifi_last_roam_why(), rover_wifi_last_roam_from(),
+               rover_wifi_last_roam_to(), ra == 0xFFFFFFFFu ? -1L : (long)ra);
         if (m > 0) n += m;
       }
 #endif
