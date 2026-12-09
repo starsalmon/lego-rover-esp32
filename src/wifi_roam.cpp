@@ -30,6 +30,22 @@ bool g_evt_hooked = false;
 
 enum class ScanPhase : uint8_t { kIdle, kRunning };
 ScanPhase g_scan = ScanPhase::kIdle;
+bool g_scan_quality = false;   // running app scan was started by the link-quality trigger
+uint32_t g_scan_end_ms = 0;    // last app scan finished (its off-channel time costs pings)
+
+// ---- link-quality roaming state ----
+uint32_t g_up_ms = 0;          // GOT_IP time on the current AP (dwell)
+uint32_t g_bad_ts[16] = {0};   // ring of recent bad link-health samples (0 = empty)
+uint8_t g_bad_i = 0;
+uint32_t g_last_qscan_ms = 0;
+uint32_t g_qscan_ms = ROVER_WIFI_QSCAN_MIN_MS;   // grows when no acceptable AP is found
+uint32_t g_qroam_count = 0;
+uint32_t g_qscan_count = 0;
+char g_last_why = '-';         // R = RSSI roam, Q = link-quality roam, P = debug prefer
+uint8_t g_last_from = 0, g_last_to = 0;
+uint32_t g_last_roam_evt_ms = 0;
+struct BadAp { uint8_t b[6]; uint32_t until_ms; };
+BadAp g_bad_ap[4] = {};        // APs we left for bad link quality: soft RSSI penalty for a few minutes
 int g_scan_rssi_before = 0;
 uint8_t g_scan_bssid_before[6] = {0};
 
@@ -118,6 +134,68 @@ void block_bssid(const uint8_t* b, uint32_t now, uint32_t ms) {
                 b[5], (unsigned long)(ms / 1000));
 }
 
+bool ap_penalised(const uint8_t* b, uint32_t now) {
+  if (!b) return false;
+  for (auto& e : g_bad_ap) {
+    if (e.until_ms && (int32_t)(e.until_ms - now) > 0 && bssid_same(e.b, b)) return true;
+  }
+  return false;
+}
+
+int ap_penalty(const uint8_t* b, uint32_t now) {
+  return ap_penalised(b, now) ? ROVER_WIFI_BAD_AP_PENALTY_DB : 0;
+}
+
+void penalise_ap(const uint8_t* b, uint32_t now) {
+  static const uint8_t zero[6] = {0};
+  if (!b || bssid_same(b, zero)) return;
+  BadAp* slot = &g_bad_ap[0];
+  uint32_t oldest = 0xFFFFFFFFu;
+  for (auto& e : g_bad_ap) {
+    if (bssid_same(e.b, b)) { slot = &e; break; }
+    if (!e.until_ms || (int32_t)(e.until_ms - now) <= 0) { slot = &e; oldest = 0; continue; }
+    if (oldest && e.until_ms < oldest) { oldest = e.until_ms; slot = &e; }
+  }
+  memcpy(slot->b, b, 6);
+  slot->until_ms = (now + ROVER_WIFI_BAD_AP_MS) | 1;
+  Serial.printf("[wifi] bad link on %02X: -%d dB penalty for %lus\n", b[5], ROVER_WIFI_BAD_AP_PENALTY_DB,
+                (unsigned long)(ROVER_WIFI_BAD_AP_MS / 1000));
+}
+
+int bad_recent(uint32_t now) {
+  int c = 0;
+  for (uint32_t t : g_bad_ts) {
+    if (t && (now - t) < ROVER_WIFI_QBAD_WINDOW_MS) c++;
+  }
+  return c;
+}
+
+void bad_clear() {
+  memset(g_bad_ts, 0, sizeof(g_bad_ts));
+}
+
+// Link-health samples are only evidence about the AP while associated and settled: not during an
+// app scan (off-channel by design), not right after it, and not in the first seconds after a join.
+bool quality_sample_valid(uint32_t now) {
+  if (g_link != Link::kUp || WiFi.status() != WL_CONNECTED) return false;
+  if (g_scan == ScanPhase::kRunning) return false;
+  if (g_scan_end_ms && (now - g_scan_end_ms) < 4000U) return false;
+  if (g_up_ms && (now - g_up_ms) < 5000U) return false;
+  return true;
+}
+
+void note_bad(uint32_t now) {
+  g_bad_ts[g_bad_i] = now | 1;
+  g_bad_i = (uint8_t)((g_bad_i + 1) % (sizeof(g_bad_ts) / sizeof(g_bad_ts[0])));
+}
+
+void note_roam(char why, const uint8_t* from, const uint8_t* to, uint32_t now) {
+  g_last_why = why;
+  g_last_from = from ? from[5] : 0;
+  g_last_to = to ? to[5] : 0;
+  g_last_roam_evt_ms = now | 1;
+}
+
 uint32_t backoff_ms(uint32_t attempt) {
   uint32_t d = 300U << (attempt > 5 ? 5 : attempt);   // 0.3, 0.6, 1.2, 2.4, 4.8, 9.6 s
   if (d > 8000U) d = 8000U;
@@ -154,7 +232,8 @@ void link_pick_and_join(int n, uint32_t now) {
     const int r = WiFi.RSSI(i);
     if (!b) continue;
     if (r > any_rssi) { any_rssi = r; any = i; }
-    if (!is_blocked(b, now) && r > best_rssi) { best_rssi = r; best = i; }
+    const int eff = r - ap_penalty(b, now);   // recently-bad AP: soft penalty, still usable
+    if (!is_blocked(b, now) && eff > best_rssi) { best_rssi = eff; best = i; }
   }
   const int pick = best >= 0 ? best : any;   // all blocked -> strongest anyway (never stop)
   if (pick < 0) {
@@ -197,6 +276,11 @@ void link_events(uint32_t now) {
     }
     g_link_had = true;
     g_link = Link::kUp;
+    g_up_ms = now;
+    bad_clear();
+    if (const uint8_t* b = WiFi.BSSID()) {
+      Serial.printf("[wifi] up on %02X ch%d rssi %d\n", b[5], (int)WiFi.channel(), WiFi.RSSI());
+    }
     g_rssi_avg = 0;
     g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;
     g_last_check_ms = now;   // let the EMA settle before the first roam check
@@ -242,7 +326,8 @@ void link_tick(uint32_t now) {
       WiFi.disconnect(false);
       // Fast path (ESP-IDF "fast connect"): first try after a loss goes straight to the AP we just had,
       // no scan, unless it is the one that refused/dropped us. Later tries scan for the best other BSSID.
-      if (g_link_attempts == 0 && g_good_set && !is_blocked(g_good_bssid, now)) {
+      if (g_link_attempts == 0 && g_good_set && !is_blocked(g_good_bssid, now) &&
+          !ap_penalised(g_good_bssid, now)) {
         link_join(g_good_bssid, g_good_ch, now);
         g_link_join_ms = 6000;
         break;
@@ -272,10 +357,14 @@ void link_tick(uint32_t now) {
 void finish_scan_and_maybe_roam(uint32_t now_ms) {
   const int n = WiFi.scanComplete();
   g_scan = ScanPhase::kIdle;
+  g_scan_end_ms = now_ms | 1;
+  const bool quality = g_scan_quality;
+  g_scan_quality = false;
   if (n <= 0) {
     if (n >= 0) {
       WiFi.scanDelete();
     }
+    if (quality) g_qscan_ms = g_qscan_ms * 2 > ROVER_WIFI_QSCAN_MAX_MS ? ROVER_WIFI_QSCAN_MAX_MS : g_qscan_ms * 2;
     return;
   }
 
@@ -298,6 +387,29 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
       return;
     }
     g_prefer_roam_now = true;
+  } else if (quality) {
+  // Link-quality roam: the current AP has been dropping/stalling traffic. Move to another AP that is
+  // within ROVER_WIFI_QROAM_WITHIN_DB of the current one or stronger (after its bad-AP penalty).
+  const int current_rssi = WiFi.RSSI() < 0 ? WiFi.RSSI() : (int)lroundf(g_rssi_avg);
+  int best_eff = -127;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != g_ssid) continue;
+    const uint8_t* cand = WiFi.BSSID(i);
+    if (!cand || bssid_same(cand, g_scan_bssid_before) || is_blocked(cand, now_ms)) continue;
+    const int eff = WiFi.RSSI(i) - ap_penalty(cand, now_ms);
+    if (eff >= current_rssi - ROVER_WIFI_QROAM_WITHIN_DB && eff > best_eff) {
+      best_eff = eff;
+      best_rssi = WiFi.RSSI(i);
+      best_idx = i;
+    }
+  }
+  if (best_idx < 0) {
+    Serial.printf("[wifi] link-quality scan: no AP within %d dB of current %d\n", ROVER_WIFI_QROAM_WITHIN_DB,
+                  current_rssi);
+    WiFi.scanDelete();
+    g_qscan_ms = g_qscan_ms * 2 > ROVER_WIFI_QSCAN_MAX_MS ? ROVER_WIFI_QSCAN_MAX_MS : g_qscan_ms * 2;
+    return;
+  }
   } else {
   // Roam only when the current AP is weak (smoothed < trigger) and another is clearly better:
   // >= HYSTERESIS dB above the smoothed current RSSI, not blocked. Plus MIN_INTERVAL between roams: no flapping.
@@ -315,7 +427,8 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
       continue;
     }
     const int rssi = WiFi.RSSI(i);
-    if (rssi >= current_rssi + ROVER_WIFI_ROAM_HYSTERESIS_DB &&
+    const int eff = rssi - ap_penalty(cand, now_ms);   // a recently-bad AP needs an extra margin
+    if (eff >= current_rssi + ROVER_WIFI_ROAM_HYSTERESIS_DB &&
         rssi > best_rssi) {
       best_rssi = rssi;
       best_idx = i;
@@ -327,11 +440,12 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
     g_check_ms = g_check_ms * 2 > ROVER_WIFI_ROAM_MAX_CHECK_MS ? ROVER_WIFI_ROAM_MAX_CHECK_MS : g_check_ms * 2;
     return;
   }
-  if (best_rssi != -127 && g_last_roam_ms && (now_ms - g_last_roam_ms) < ROVER_WIFI_ROAM_MIN_INTERVAL_MS &&
-      !g_prefer_roam_now) {
+  if (!quality && best_rssi != -127 && g_last_roam_ms &&
+      (now_ms - g_last_roam_ms) < ROVER_WIFI_ROAM_MIN_INTERVAL_MS && !g_prefer_roam_now) {
     WiFi.scanDelete();
     return;
   }
+  const char why = g_prefer_roam_now ? 'P' : (quality ? 'Q' : 'R');
   g_prefer_roam_now = false;
   g_check_ms = ROVER_WIFI_ROAM_CHECK_MS;
 
@@ -344,11 +458,18 @@ void finish_scan_and_maybe_roam(uint32_t now_ms) {
   uint8_t tgt_bssid[6];
   memcpy(tgt_bssid, tgt, 6);
 
-  Serial.printf("[wifi] roam #%lu: rssi %d -> %d ch%ld ",
-                (unsigned long)(g_roam_count + 1), g_scan_rssi_before, best_rssi, (long)ch);
+  Serial.printf("[wifi] roam #%lu (%s): rssi %d -> %d ch%ld bad=%d ",
+                (unsigned long)(g_roam_count + 1), why == 'Q' ? "link quality" : (why == 'P' ? "prefer" : "rssi"),
+                g_scan_rssi_before, best_rssi, (long)ch, bad_recent(now_ms));
   log_bssid("from", g_scan_bssid_before);
   log_bssid("to", tgt_bssid);
 
+  if (why == 'Q') {
+    penalise_ap(g_scan_bssid_before, now_ms);   // don't flap straight back to the AP that was bad
+    g_qroam_count++;
+    g_qscan_ms = ROVER_WIFI_QSCAN_MIN_MS;
+  }
+  note_roam(why, g_scan_bssid_before, tgt_bssid, now_ms);
   g_roam_count++;
   g_last_roam_ms = now_ms;
   WiFi.scanDelete();
@@ -414,6 +535,8 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     const int pending = WiFi.scanComplete();
     if (pending == -2) {
       g_scan = ScanPhase::kIdle;
+      g_scan_quality = false;
+      g_scan_end_ms = now_ms | 1;
       return;
     }
     if (pending == -1) {
@@ -431,7 +554,7 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     g_scan_rssi_before = WiFi.RSSI();
     copy_current_bssid(g_scan_bssid_before);
     g_app_scans++;
-    const int rc = WiFi.scanNetworks(true, false);
+    const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
     if (rc == -1) {
       g_scan = ScanPhase::kRunning;
     } else {
@@ -443,6 +566,30 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     g_rssi_sample_ms = now_ms;
     const int r = WiFi.RSSI();
     if (r < 0) g_rssi_avg = (g_rssi_avg == 0) ? (float)r : g_rssi_avg * 0.8f + (float)r * 0.2f;   // ~5 s EMA
+  }
+  // Link-quality trigger: enough bad health samples in the window, after the minimum dwell on this AP,
+  // rate-limited (backs off when no acceptable AP is found). Healthy links never scan here.
+  if (bad_recent(now_ms) >= ROVER_WIFI_QBAD_N && (now_ms - g_up_ms) >= ROVER_WIFI_QROAM_DWELL_MS &&
+      (!g_last_roam_ms || (now_ms - g_last_roam_ms) >= ROVER_WIFI_QROAM_DWELL_MS) &&
+      (!g_last_qscan_ms || (now_ms - g_last_qscan_ms) >= g_qscan_ms)) {
+    g_last_qscan_ms = now_ms;
+    g_qscan_count++;
+    g_scan_quality = true;
+    g_scan_rssi_before = WiFi.RSSI();
+    copy_current_bssid(g_scan_bssid_before);
+    Serial.printf("[wifi] link-quality scan #%lu: %d bad samples in %lus on %02X rssi %d\n",
+                  (unsigned long)g_qscan_count, bad_recent(now_ms),
+                  (unsigned long)(ROVER_WIFI_QBAD_WINDOW_MS / 1000), g_scan_bssid_before[5], g_scan_rssi_before);
+    g_app_scans++;
+    const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
+    if (rc == -1) {
+      g_scan = ScanPhase::kRunning;
+    } else if (rc >= 0) {
+      finish_scan_and_maybe_roam(now_ms);
+    } else {
+      g_scan_quality = false;
+    }
+    return;
   }
   if (g_last_check_ms && (now_ms - g_last_check_ms) < g_check_ms) {
     return;
@@ -458,7 +605,8 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
   g_scan_rssi_before = rssi;
   copy_current_bssid(g_scan_bssid_before);
   g_app_scans++;
-  const int rc = WiFi.scanNetworks(true, false);
+  g_scan_quality = false;
+  const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
   if (rc == -1) {
     g_scan = ScanPhase::kRunning;
   } else if (rc >= 0) {
@@ -510,4 +658,25 @@ uint32_t rover_wifi_link_attempts() { return g_link_attempts; }
 void rover_wifi_link_test_drop() {
   Serial.println("[wifi] test drop requested");
   WiFi.disconnect(false);   // ASSOC_LEAVE: not blocked, manager re-joins after backoff
+}
+
+void rover_wifi_link_quality(bool good) {
+  const uint32_t now = millis();
+  if (good || !quality_sample_valid(now)) return;
+  note_bad(now);
+}
+void rover_wifi_link_gap(uint32_t gap_ms) {
+  if (gap_ms < ROVER_WIFI_QGAP_MS) return;
+  const uint32_t now = millis();
+  if (!quality_sample_valid(now)) return;
+  note_bad(now);
+}
+int rover_wifi_link_bad_samples() { return bad_recent(millis()); }
+uint32_t rover_wifi_qroam_count() { return g_qroam_count; }
+uint32_t rover_wifi_qscan_count() { return g_qscan_count; }
+char rover_wifi_last_roam_why() { return g_last_why; }
+uint8_t rover_wifi_last_roam_from() { return g_last_from; }
+uint8_t rover_wifi_last_roam_to() { return g_last_to; }
+uint32_t rover_wifi_last_roam_age_s() {
+  return g_last_roam_evt_ms ? (millis() - g_last_roam_evt_ms) / 1000U : 0xFFFFFFFFu;
 }
