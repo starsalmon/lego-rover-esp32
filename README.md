@@ -51,7 +51,7 @@ Manual ON + link OK overrides `/cmd_vel`. Link loss (**300 ms** failsafe), manua
 
 All three boards use stock Arduino-ESP32 station Wi-Fi (`src/rover_wifi.cpp`): `WIFI_ALL_CHANNEL_SCAN` + `WIFI_CONNECT_AP_BY_SIGNAL` so each join picks the strongest AP for the SSID, `setAutoReconnect(true)` for re-joins after a drop, power save off, TX power left at the driver default. There is no app-level scanning or roaming.
 
-Both micro-ROS boards run the reconnection state machine from the official `micro_ros_platformio` reconnection example (`WAITING_AGENT` → `AGENT_AVAILABLE` → `AGENT_CONNECTED` → `AGENT_DISCONNECTED`, agent ping every 500 ms while waiting and every 200 ms while connected, full `destroy_entities()` on loss). On the drive board every ping holds the session mutex because `imu_diag_task` publishes on the same session.
+Both micro-ROS boards run the reconnection state machine from the official `micro_ros_platformio` reconnection example (`WAITING_AGENT` → `AGENT_AVAILABLE` → `AGENT_CONNECTED` → `AGENT_DISCONNECTED`, agent ping every 500 ms while waiting and every 200 ms while connected (connected pings allow 5 × 100 ms attempts so a busy shared agent does not drop the session), full `destroy_entities()` on loss). On the drive board every ping holds the session mutex because `imu_diag_task` publishes on the same session.
 
 ## T-Display boot beeps
 
