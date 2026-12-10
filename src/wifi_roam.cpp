@@ -54,6 +54,24 @@ int g_ls_n = -1, g_ls_cur = -127, g_ls_best_rssi = -127;
 uint8_t g_ls_best_oct = 0;
 char g_ls_res = '-';           // R roamed, N no AP qualified, E scan empty/failed, P prefer, '-' none yet
 uint32_t g_ls_ms = 0;
+// Arduino's scanComplete() returns WIFI_SCAN_FAILED once max_ms_per_chan*20 (2.2 s here) has passed since the
+// start, but a scan with the radio associated and busy (home-channel returns, traffic) often needs longer; the
+// SCAN_DONE event and the results arrive afterwards. Treating that early -2 as a failure discarded every roam
+// scan (run m: 277 scans, 0 roams, no candidate ever evaluated). Wait for our own SCAN_DONE event instead.
+uint32_t g_scan_t0 = 0;
+uint32_t g_scan_done_at = 0;
+uint32_t g_scan_late = 0;      // scans whose results arrived after Arduino's own 2.2 s timeout
+#ifndef ROVER_WIFI_SCAN_WAIT_MS
+#define ROVER_WIFI_SCAN_WAIT_MS 8000U
+#endif
+void scan_wait_begin(uint32_t now) { g_scan_t0 = now | 1; g_scan_done_at = g_scan_done; }
+// 0 = still running, 1 = SCAN_DONE seen (results readable), -1 = gave up waiting
+int scan_wait_state(uint32_t now) {
+  if (g_scan_done != g_scan_done_at) return 1;
+  if ((now - g_scan_t0) > ROVER_WIFI_SCAN_WAIT_MS) return -1;
+  return 0;
+}
+
 // Stale association RSSI: WiFi.RSSI() unchanged for this many 1 s samples while the link is bad =>
 // force a fresh scan+join (the link manager then picks the strongest BSSID).
 int g_rssi_last = 0;
@@ -356,16 +374,16 @@ void link_tick(uint32_t now) {
       if (WiFi.scanNetworks(true, false) == -1) {
         g_link = Link::kScanning;
         g_link_t0 = now;
+        scan_wait_begin(now);
       } else {
         link_join(nullptr, 0, now);
       }
       break;
     case Link::kScanning: {
+      const int w = scan_wait_state(now);
+      if (w == 0) break;
+      if (w < 0) { WiFi.scanDelete(); link_join(nullptr, 0, now); break; }
       const int n = WiFi.scanComplete();
-      if (n == -1) {
-        if (now - g_link_t0 > 8000) { WiFi.scanDelete(); link_join(nullptr, 0, now); }
-        break;
-      }
       if (n < 0) { link_join(nullptr, 0, now); break; }
       link_pick_and_join(n, now);
       break;
@@ -580,16 +598,21 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
   }
 
   if (g_scan == ScanPhase::kRunning) {
-    const int pending = WiFi.scanComplete();
-    if (pending == -2) {
+    const int w = scan_wait_state(now_ms);
+    if (w == 0) {
+      return;
+    }
+    if (w < 0) {   // no SCAN_DONE in time: give up on this scan (backs off like an empty scan)
+      g_ls_ms = now_ms | 1; g_ls_n = -2; g_ls_res = 'T';
+      g_scan_prefer = false; g_prefer = 0; g_prefer_roam_now = false;
+      if (g_scan_quality) g_qscan_ms = g_qscan_ms * 2 > ROVER_WIFI_QSCAN_MAX_MS ? ROVER_WIFI_QSCAN_MAX_MS : g_qscan_ms * 2;
+      WiFi.scanDelete();
       g_scan = ScanPhase::kIdle;
       g_scan_quality = false;
       g_scan_end_ms = now_ms | 1;
       return;
     }
-    if (pending == -1) {
-      return;
-    }
+    if (WiFi.scanComplete() >= 0 && (now_ms - g_scan_t0) > 2200U) g_scan_late++;
     finish_scan_and_maybe_roam(now_ms);
     return;
   }
@@ -604,6 +627,7 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     g_app_scans++;
     const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
     if (rc == -1) {
+      scan_wait_begin(now_ms);
       g_scan = ScanPhase::kRunning;
     } else {
       finish_scan_and_maybe_roam(now_ms);
@@ -645,6 +669,7 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
     g_app_scans++;
     const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
     if (rc == -1) {
+      scan_wait_begin(now_ms);
       g_scan = ScanPhase::kRunning;
     } else if (rc >= 0) {
       finish_scan_and_maybe_roam(now_ms);
@@ -670,6 +695,7 @@ void rover_wifi_roam_tick(uint32_t now_ms) {
   g_scan_quality = false;
   const int rc = WiFi.scanNetworks(true, false, false, ROVER_WIFI_ROAM_SCAN_MS_PER_CH);
   if (rc == -1) {
+    scan_wait_begin(now_ms);
     g_scan = ScanPhase::kRunning;
   } else if (rc >= 0) {
     finish_scan_and_maybe_roam(now_ms);
@@ -743,6 +769,7 @@ char rover_wifi_last_scan_result() { return g_ls_res; }
 int32_t rover_wifi_last_scan_age_s() { return g_ls_ms ? (int32_t)((millis() - g_ls_ms) / 1000U) : -1; }
 uint32_t rover_wifi_rssi_same_s() { return g_rssi_same_n; }
 uint32_t rover_wifi_stale_rejoins() { return g_stale_rejoins; }
+uint32_t rover_wifi_scan_late_count() { return g_scan_late; }
 uint32_t rover_wifi_qscan_count() { return g_qscan_count; }
 char rover_wifi_last_roam_why() { return g_last_why; }
 uint8_t rover_wifi_last_roam_from() { return g_last_from; }
