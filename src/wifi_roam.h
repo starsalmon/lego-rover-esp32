@@ -131,6 +131,8 @@ int32_t rover_wifi_last_scan_age_s();
 /** Seconds WiFi.RSSI() (association record) has returned the same value; a frozen value on a bad link forces a re-join. */
 uint32_t rover_wifi_rssi_same_s();
 uint32_t rover_wifi_stale_rejoins();
+/** Scans whose results arrived after Arduino core own 2.2 s scanComplete() timeout (used to be discarded). */
+uint32_t rover_wifi_scan_late_count();
 /** Last roam: why ('R' rssi, 'Q' link quality, 'P' debug prefer, '-' none), BSSID last octets, age (s). */
 char rover_wifi_last_roam_why();
 uint8_t rover_wifi_last_roam_from();
