@@ -905,6 +905,11 @@ void wifi_start() {
 
 // micro-ROS reconnection state machine from the official micro_ros_platformio
 // example (micro-ros_reconnection_example).
+// Connected-state ping: up to this many 100 ms attempts before the session counts as
+// lost (the agent is shared with the drive board and stalls while creating its entities).
+#ifndef ROVER_UROS_PING_ATTEMPTS
+#define ROVER_UROS_PING_ATTEMPTS 5
+#endif
 #define EXECUTE_EVERY_N_MS(MS, X) \
   do { \
     static volatile int64_t init = -1; \
@@ -937,7 +942,7 @@ void handle_ros_state() {
       }
       break;
     case RosState::AGENT_CONNECTED:
-      EXECUTE_EVERY_N_MS(200, ros_state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
+      EXECUTE_EVERY_N_MS(200, ros_state = (RMW_RET_OK == rmw_uros_ping_agent(100, ROVER_UROS_PING_ATTEMPTS))
                                               ? RosState::AGENT_CONNECTED
                                               : RosState::AGENT_DISCONNECTED);
       if (ros_state == RosState::AGENT_CONNECTED) {

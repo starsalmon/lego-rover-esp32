@@ -478,6 +478,12 @@ static bool support_ok = false;
 #ifndef ROVER_UROS_PING_LOCK_MS
 #define ROVER_UROS_PING_LOCK_MS 30
 #endif
+// Connected-state ping: up to this many 100 ms attempts before the session counts as
+// lost. One attempt dropped both boards whenever the shared agent was busy creating the
+// other board's entities (each re-create then knocked out the other board).
+#ifndef ROVER_UROS_PING_ATTEMPTS
+#define ROVER_UROS_PING_ATTEMPTS 5
+#endif
 // Reliable /imu/data publish runs the session until the agent ACKs (default up to
 // 1000 ms) while holding uros_mu. Keep that short; unacked samples are still
 // retransmitted by the reliable stream.
@@ -1527,9 +1533,9 @@ void on_cmd(const void *msgin) {
 
 enum class AgentPing { kPong, kNoPong, kBusy };
 
-static AgentPing ping_agent() {
+static AgentPing ping_agent(uint8_t attempts) {
   if (!uros_lock(pdMS_TO_TICKS(ROVER_UROS_PING_LOCK_MS))) return AgentPing::kBusy;
-  const bool pong = (RMW_RET_OK == rmw_uros_ping_agent(100, 1));
+  const bool pong = (RMW_RET_OK == rmw_uros_ping_agent(100, attempts));
   uros_unlock();
   return pong ? AgentPing::kPong : AgentPing::kNoPong;
 }
@@ -1537,7 +1543,7 @@ static AgentPing ping_agent() {
 static void handle_ros_state() {
   switch (ros_state) {
   case RosState::WAITING_AGENT:
-    EXECUTE_EVERY_N_MS(500, if (ping_agent() == AgentPing::kPong) ros_state = RosState::AGENT_AVAILABLE);
+    EXECUTE_EVERY_N_MS(500, if (ping_agent(1) == AgentPing::kPong) ros_state = RosState::AGENT_AVAILABLE);
     break;
 
   case RosState::AGENT_AVAILABLE: {
@@ -1579,7 +1585,7 @@ static void handle_ros_state() {
   }
 
   case RosState::AGENT_CONNECTED:
-    EXECUTE_EVERY_N_MS(200, if (ping_agent() == AgentPing::kNoPong) ros_state = RosState::AGENT_DISCONNECTED);
+    EXECUTE_EVERY_N_MS(200, if (ping_agent(ROVER_UROS_PING_ATTEMPTS) == AgentPing::kNoPong) ros_state = RosState::AGENT_DISCONNECTED);
     break;
 
   case RosState::AGENT_DISCONNECTED:
