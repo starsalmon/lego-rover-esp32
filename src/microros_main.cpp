@@ -74,6 +74,7 @@ static void IRAM_ATTR direct_right_isr() {
 #include "rover_go_button.h"
 #include "rover_display.h"
 #include "rover_ota.h"
+#include "rover_cmd_lease.h"
 #include "rover_pins_s3.h"
 #if defined(ROVER_MCP_IR)
 #include "rover_mcp_ir.h"
@@ -280,6 +281,8 @@ static volatile uint32_t diag_stall_count = 0;
 static volatile uint32_t diag_bump_count = 0;
 static volatile uint32_t diag_cmd_count = 0;
 static volatile uint32_t diag_cmd_drop = 0;
+static volatile uint32_t diag_lease_zero = 0;
+static RoverCmdLease cmd_lease;
 static bool pi_session_sub_value = false;
 static uint32_t last_pi_traffic_ms = 0;
 static bool bridge_live_latched = false;
@@ -478,11 +481,13 @@ static bool support_ok = false;
 #ifndef ROVER_UROS_PING_LOCK_MS
 #define ROVER_UROS_PING_LOCK_MS 30
 #endif
-// Connected-state ping: up to this many 100 ms attempts before the session counts as
-// lost. One attempt dropped both boards whenever the shared agent was busy creating the
-// other board's entities (each re-create then knocked out the other board).
-#ifndef ROVER_UROS_PING_ATTEMPTS
-#define ROVER_UROS_PING_ATTEMPTS 5
+// Connected-state ping (one 100 ms attempt every 200 ms): the session only counts as
+// lost after the agent has gone unanswered for this long. Wi-Fi delays of 0.5-2.7 s
+// (ICMP RTT to this board, no packet loss) are common; the XRCE reliable streams ride
+// them out, whereas tearing the session down and re-creating it costs 5-16 s of blind
+// driving and, on the shared agent, knocks out the other boards too.
+#ifndef ROVER_UROS_LOST_AFTER_MS
+#define ROVER_UROS_LOST_AFTER_MS 3000
 #endif
 // Reliable /imu/data publish runs the session until the agent ACKs (default up to
 // 1000 ms) while holding uros_mu. Keep that short; unacked samples are still
@@ -1349,6 +1354,7 @@ static void destroy_entities() {
 
 static void on_session_lost() {
   force_stop("agent lost");
+  cmd_lease.reset();
   ros_state = RosState::WAITING_AGENT;
   ros_connected_at_ms = 0;
   // Drop Connected before fini so imu_diag_task skips rcl_publish.
@@ -1450,7 +1456,10 @@ static void apply_drive(float yaw_rate, float dt) {
   v = last_lin;
   turn = last_ang;
 #endif
-  const bool cmd_fresh = cmd_ms != 0 && (millis() - cmd_ms) <= CMD_TIMEOUT_MS;
+  // The lease (rover_cmd_lease.h) stops commands that sat in the link and arrived in a
+  // burst, or one at a time after a stall, from extending the deadman.
+  const bool cmd_fresh = cmd_ms != 0 && (millis() - cmd_ms) <= CMD_TIMEOUT_MS &&
+                         (ps4_cmd_active || cmd_lease.valid(millis()));
 
 #if defined(ROVER_SONAR)
   if (!sonar_drive_override && (!cmd_fresh || (!pi_session_sub_value && !ps4_cmd_active))) {
@@ -1502,6 +1511,9 @@ static void ingest_cmd_vel_twist(float lin, float ang, bool from_ps4) {
   last_ang = ang;
   last_drive_ms = millis();
 #endif
+  if (!from_ps4 && cmd_lease.on_arrival(millis()) == 0) {
+    diag_lease_zero++;
+  }
   if (!from_ps4) {
     last_pi_traffic_ms = millis();
     bridge_live_latched = true;
@@ -1538,6 +1550,24 @@ static AgentPing ping_agent(uint8_t attempts) {
   const bool pong = (RMW_RET_OK == rmw_uros_ping_agent(100, attempts));
   uros_unlock();
   return pong ? AgentPing::kPong : AgentPing::kNoPong;
+}
+
+// Connected-state liveness: one 100 ms ping per tick; lost only after the agent has been
+// silent for ROVER_UROS_LOST_AFTER_MS (a pong, or a ping skipped because the session is
+// busy publishing, restarts the clock).
+static void check_agent_link() {
+  static uint32_t silent_since_ms = 0;
+  const AgentPing p = ping_agent(1);
+  const uint32_t now = millis();
+  if (p == AgentPing::kNoPong) {
+    if (silent_since_ms == 0) silent_since_ms = now ? now : 1;
+    if (now - silent_since_ms >= ROVER_UROS_LOST_AFTER_MS) {
+      silent_since_ms = 0;
+      ros_state = RosState::AGENT_DISCONNECTED;
+    }
+  } else {
+    silent_since_ms = 0;
+  }
 }
 
 static void handle_ros_state() {
@@ -1585,7 +1615,7 @@ static void handle_ros_state() {
   }
 
   case RosState::AGENT_CONNECTED:
-    EXECUTE_EVERY_N_MS(200, if (ping_agent(ROVER_UROS_PING_ATTEMPTS) == AgentPing::kNoPong) ros_state = RosState::AGENT_DISCONNECTED);
+    EXECUTE_EVERY_N_MS(200, check_agent_link());
     break;
 
   case RosState::AGENT_DISCONNECTED:
@@ -2591,7 +2621,7 @@ void loop() {
       const int now_ms_i = (int)millis();
       n = snprintf(drive_diag_buf, sizeof(drive_diag_buf),
                "part=d t=%lu estop=%d batcrit=%d sblk=%ld ses=%d lin=%.2f ang=%.2f tgt=%.2f/%.2f cur=%.2f/%.2f "
-               "stalls=%lu bumps=%lu cmds=%lu drop=%lu ticksL=%lu ticksR=%lu tick_pubs=%lu tick_gate=%s",
+               "stalls=%lu bumps=%lu cmds=%lu drop=%lu lease0=%lu ticksL=%lu ticksR=%lu tick_pubs=%lu tick_gate=%s",
                (unsigned long)now,
 #ifdef ROVER_TDISPLAY_S3
                (int)estop.active(), (int)battery.critical(),
@@ -2601,7 +2631,7 @@ void loop() {
                (long)((int)stall_block_until - now_ms_i), (int)pi_session_sub_value, last_lin, last_ang,
                drv.tgt_left(), drv.tgt_right(), drv.cur_left(), drv.cur_right(),
                (unsigned long)diag_stall_count, (unsigned long)diag_bump_count,
-               (unsigned long)diag_cmd_count, (unsigned long)diag_cmd_drop,
+               (unsigned long)diag_cmd_count, (unsigned long)diag_cmd_drop, (unsigned long)diag_lease_zero,
                (unsigned long)direct_left_ticks, (unsigned long)direct_right_ticks,
                (unsigned long)tick_pub_count, tick_gate);
 #if defined(ROVER_MICROROS_WIFI) && defined(ENABLE_PS4_ESPNOW)
