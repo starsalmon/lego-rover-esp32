@@ -40,7 +40,7 @@ Pros3StatusLed::Phase Pros3StatusLed::_phase(uint32_t now_ms) const {
     return Phase::kBoot;
   }
   const bool net_grace = now_ms < _network_grace_until;
-  if (!_in.wifi_connected || !_in.uros_transport) {
+  if (!_in.wifi_connected) {
     return Phase::kWifiConnecting;
   }
   if (_in.agent_connected) {
