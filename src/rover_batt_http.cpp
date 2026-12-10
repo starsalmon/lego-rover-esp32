@@ -4,7 +4,7 @@
 #include <math.h>
 #include <WiFi.h>
 
-#include "wifi_roam.h"
+#include "rover_wifi.h"
 
 namespace {
 
@@ -36,32 +36,15 @@ void handle_battery() {
   s_srv->send(200, "application/json", buf);
 }
 
-// Link-manager diagnostics. GET /wifi: link state. POST /wifi/drop: drop the association once so a
-// parked reconnect test can confirm the re-join (no motion involved).
+// GET /wifi: association state.
 void handle_wifi() {
-  char buf[256];
-  const uint8_t *b = WiFi.BSSID();
+  char buf[160];
   snprintf(buf, sizeof(buf),
-           "{\"up\":%d,\"rssi\":%d,\"ch\":%d,\"bssid\":\"%02X\",\"epoch\":%lu,\"reason\":%u,\"disc\":%lu,\"avg\":%d,\"roams\":%lu,\"uptime_ms\":%lu}",
-           (int)rover_wifi_link_up(), WiFi.RSSI(), (int)WiFi.channel(), b ? b[5] : 0,
-           (unsigned long)rover_wifi_link_epoch(), (unsigned)rover_wifi_link_last_reason(),
-           (unsigned long)rover_wifi_disconnect_count(), rover_wifi_roam_rssi_avg(),
-           (unsigned long)rover_wifi_roam_count(), (unsigned long)millis());
+           "{\"up\":%d,\"rssi\":%d,\"ch\":%d,\"bssid\":\"%02X\",\"disc\":%lu,\"reason\":%u,\"uptime_ms\":%lu}",
+           (int)(WiFi.status() == WL_CONNECTED), WiFi.RSSI(), (int)WiFi.channel(), rover_wifi_bssid_last_octet(),
+           (unsigned long)rover_wifi_disconnect_count(), (unsigned)rover_wifi_last_disconnect_reason(),
+           (unsigned long)millis());
   s_srv->send(200, "application/json", buf);
-}
-
-// POST /wifi/prefer?b=16 (hex last octet): debug, scan once and roam to that AP.
-void handle_wifi_prefer() {
-  const String a = s_srv->arg("b");
-  const long v = strtol(a.c_str(), nullptr, 16);
-  if (a.length() == 0 || v <= 0 || v > 255) { s_srv->send(400, "text/plain", "b=<hex last octet>"); return; }
-  s_srv->send(200, "text/plain", rover_wifi_roam_prefer((uint8_t)v) ? "prefer queued" : "busy");
-}
-
-void handle_wifi_drop() {
-  s_srv->send(200, "application/json", "{\"ok\":true,\"drop\":true}");
-  delay(50);
-  rover_wifi_link_test_drop();
 }
 
 }  // namespace
@@ -73,10 +56,8 @@ void rover_batt_http_begin() {
   s_srv = new WebServer(80);
   s_srv->on("/battery", HTTP_GET, handle_battery);
   s_srv->on("/wifi", HTTP_GET, handle_wifi);
-  s_srv->on("/wifi/drop", HTTP_POST, handle_wifi_drop);
-  s_srv->on("/wifi/prefer", HTTP_POST, handle_wifi_prefer);
   s_srv->begin();
-  Serial.println("battery HTTP /battery on :80");
+  Serial.println("HTTP /battery /wifi on :80");
 }
 
 void rover_batt_http_tick(float voltage) {

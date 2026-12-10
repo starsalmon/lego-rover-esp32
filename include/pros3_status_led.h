@@ -6,7 +6,6 @@
 
 struct Pros3StatusLedInput {
   bool wifi_connected = false;
-  bool uros_transport = false;  // Wi-Fi up and XRCE transport configured
   bool agent_connected = false;
   bool agent_reconnecting = false;  // session create in progress or tearing down
 };

@@ -45,11 +45,13 @@ The **T-Display** drive board (`s3_tdisplay_microros_rover_drive`) can take manu
 
 Manual ON + link OK overrides `/cmd_vel`. Link loss (**300 ms** failsafe), manual OFF, or controller disconnect → motors stop and ROS session drive resumes. Acks are sent on **every** packet (even while the micro-ROS agent is down) so the bridge learns Rover’s STA MAC and Wi-Fi channel. Flip steering in `platformio.ini` with `-DROVER_PS4_STEER_SIGN=-1.0f` if needed.
 
-`/rover/drive_diag` (1 Hz) also adds `ps4_link`, `ps4_man`, `ps4_age`, `ps4_ch`, `ps4_ack`; the TFT shows `PS4 MAN` when active. `bssid=` / `roams=` show the associated AP and app roam count. Pro S3 `/rover/tof/wifi` adds `bssid` last octet and roam count as elements 7–8.
+`/rover/drive_diag` (1 Hz) also adds `ps4_link`, `ps4_man`, `ps4_age`, `ps4_ch`, `ps4_ack`; the TFT shows `PS4 MAN` when active. `part=h` ends with `bssid=` (last octet), `ch=`, `wdisc=` (Wi-Fi disconnects) and `wrsn=` (last disconnect reason). Pro S3 `/rover/tof/wifi` is `[rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo]`. The drive board also serves `GET /wifi` on :80 and the cam reports `bssid`, `ch`, `wdisc` in `/status`.
 
-### Wi-Fi roaming (same SSID, multiple APs)
+### Wi-Fi and micro-ROS link
 
-Both ROS nodes use shared `wifi_roam` (`src/wifi_roam.cpp`): `wifi_sta_config_t` rm/btm (802.11k/v) where the SDK exposes those fields (Arduino-ESP32 3.2 / IDF 4.4 here), plus a non-blocking scan every 10 s when RSSI &lt; −70 dBm. If another BSSID is ≥ 8 dB stronger, reconnect directly (min 30 s between roams). Power save stays off; TX power unchanged. Serial logs each roam with old/new RSSI and BSSID.
+All three boards use stock Arduino-ESP32 station Wi-Fi (`src/rover_wifi.cpp`): `WIFI_ALL_CHANNEL_SCAN` + `WIFI_CONNECT_AP_BY_SIGNAL` so each join picks the strongest AP for the SSID, `setAutoReconnect(true)` for re-joins after a drop, power save off, TX power left at the driver default. There is no app-level scanning or roaming.
+
+Both micro-ROS boards run the reconnection state machine from the official `micro_ros_platformio` reconnection example (`WAITING_AGENT` → `AGENT_AVAILABLE` → `AGENT_CONNECTED` → `AGENT_DISCONNECTED`, agent ping every 500 ms while waiting and every 200 ms while connected, full `destroy_entities()` on loss). On the drive board every ping holds the session mutex because `imu_diag_task` publishes on the same session.
 
 ## T-Display boot beeps
 

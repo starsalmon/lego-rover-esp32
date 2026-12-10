@@ -12,7 +12,6 @@
 
 #include "fleet_ps4_drive.h"
 #include "fleet_ps4_pkt.h"
-#include "wifi_roam.h"
 
 #ifndef ROVER_PS4_MAX_LIN
 #define ROVER_PS4_MAX_LIN 0.28f
@@ -310,10 +309,6 @@ static void processOneTick(uint32_t now_ms) {
     }
     pkt_handled = true;
   }
-
-  const bool pkt_fresh =
-      s_last_pkt_ms != 0 && (uint32_t)(now_ms - s_last_pkt_ms) < 2000;
-  rover_wifi_roam_set_suppress(s_manual && pkt_fresh);
 
   RoverPs4DriveOut out{};
 

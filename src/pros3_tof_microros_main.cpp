@@ -18,30 +18,11 @@
 #include <esp_system.h>
 #include <esp_wifi.h>
 
-// ---- Wi-Fi diag build flags (all reversible) ----
-#ifndef ROVER_WIFI_DIAG
-#define ROVER_WIFI_DIAG 0
-#endif
-#ifndef ROVER_WIFI_TXPOWER          // wifi_power_t enum, 0 = leave default
-#define ROVER_WIFI_TXPOWER 0
-#endif
-#ifndef ROVER_WIFI_FIRST            // join Wi-Fi before I2C / L8 firmware upload
-#define ROVER_WIFI_FIRST 0
-#endif
-#ifndef ROVER_UROS_PING_MISS        // consecutive missed pings before agent lost
-#define ROVER_UROS_PING_MISS 1
-#endif
-#ifndef ROVER_UROS_NO_SESSION_RESTART_S   // link up, no session this long => restart (reboot to a clean state); 0 = never
-#define ROVER_UROS_NO_SESSION_RESTART_S 120
-#endif
-#ifndef ROVER_UROS_PING_MS
-#define ROVER_UROS_PING_MS 100
-#endif
-
 #include <rcl/rcl.h>
 #include <rclc/rclc.h>
 #include <rclc/executor.h>
 #include <rmw_microros/rmw_microros.h>
+#include <uxr/client/util/time.h>
 #include <sensor_msgs/msg/laser_scan.h>
 #include "scan_slices.h"
 #include <sensor_msgs/msg/range.h>
@@ -63,7 +44,7 @@
 #include "rover_ota.h"
 #include "rover_pins_pros3.h"
 #include "lidar_rear_sectors.h"
-#include "wifi_roam.h"
+#include "rover_wifi.h"
 
 #ifndef ROVER_WIFI_SSID
 #define ROVER_WIFI_SSID ""
@@ -175,12 +156,10 @@ rcl_publisher_t rear_sectors_pub;
 std_msgs__msg__Float32MultiArray rear_sectors_msg;
 float rear_sectors_data[3];
 // /rover/tof/status: [0] L8 watchdog re-inits, [1] legacy (unused), [2] pca_ok, [11] sonar slot → lidar rear ok.
-// /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo, roams,
-//                   qroams, qscans, bad_samples, last_roam_why (0 none, 1 rssi, 2 quality, 3 prefer),
-//                   last_roam_from_lo, last_roam_age_s (-1 none)]
+// /rover/tof/wifi: [rssi, ant, ch, disc, uros_up, uros_lost, tx_dbm, bssid_lo]
 rcl_publisher_t tof_wifi_pub;
 std_msgs__msg__Float32MultiArray tof_wifi_msg;
-float tof_wifi_data[15];
+float tof_wifi_data[8];
 std_msgs__msg__Float32MultiArray tof_status_msg;
 float tof_status_data[16];
 // L8 diag: frames read, poll errors, valid zones / zones with no target in last frame, most common target_status
@@ -237,11 +216,10 @@ bool entities_ok = false;
 // partial state down too: skipping it leaked the session, node and rmw pool slots, so every later rclc_support_init / publisher init failed
 // locally (no traffic to the agent) while the board kept answering pings and never reconnected (run l, 17:36).
 bool support_ok = false;
-bool uros_wifi_transport_ok = false;
 IPAddress g_agent_ip;
 
-enum class RosState { kWaitAgent, kConnect, kConnected, kDisconnect };
-RosState ros_state = RosState::kWaitAgent;
+enum class RosState { WAITING_AGENT, AGENT_AVAILABLE, AGENT_CONNECTED, AGENT_DISCONNECTED };
+RosState ros_state = RosState::WAITING_AGENT;
 Pros3StatusLed g_status_led;
 bool g_had_agent_session = false;
 
@@ -779,8 +757,8 @@ bool create_entities() {
   tof_wifi_msg.layout.dim.capacity = 0;
   tof_wifi_msg.layout.data_offset = 0;
   tof_wifi_msg.data.data = tof_wifi_data;
-  tof_wifi_msg.data.size = 15;
-  tof_wifi_msg.data.capacity = 15;
+  tof_wifi_msg.data.size = 8;
+  tof_wifi_msg.data.capacity = 8;
   RCCHECK(rclc_subscription_init_default(
       &servo_angle_sub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
       "rover/servo/angle"));
@@ -893,13 +871,7 @@ void destroy_entities() {
   support_ok = false;
 }
 
-uint32_t g_diag_disc = 0, g_diag_up = 0, g_diag_lost = 0, g_diag_miss = 0;
-uint8_t g_diag_last_reason = 0;
-int g_rssi_min = 0, g_rssi_max = -127;
-uint8_t g_ping_miss = 0;
-uint32_t g_connect_retry_ms = 0, g_diag_create_fail = 0;
-uint32_t g_agent_seen_ms = 0;         // last time the agent answered a ping while waiting
-uint32_t g_no_session_since_ms = 0;   // 0 = connected (or link down); else when the session was last lost on a working link
+uint32_t g_diag_up = 0, g_diag_lost = 0, g_diag_create_fail = 0;
 
 const char* reset_reason_str(esp_reset_reason_t r) {
   switch (r) {
@@ -917,159 +889,67 @@ const char* reset_reason_str(esp_reset_reason_t r) {
   }
 }
 
-void diag_wifi_events() {
-#if ROVER_WIFI_DIAG
-  WiFi.onEvent([](WiFiEvent_t ev, WiFiEventInfo_t info) {
-    if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-      g_diag_disc++;
-      g_diag_last_reason = info.wifi_sta_disconnected.reason;
-      Serial.printf("[diag %lu] WIFI_DISC #%lu reason=%u\n", (unsigned long)millis(),
-                    (unsigned long)g_diag_disc, (unsigned)g_diag_last_reason);
-    } else if (ev == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-      Serial.printf("[diag %lu] WIFI_GOT_IP %s rssi=%d\n", (unsigned long)millis(),
-                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    }
-  });
-#endif
-}
-
-// micro-ROS UDP transport without the library's extra WiFi.begin() (that re-associated
-// and defeated our scan/roam policy).
-void uros_set_transport_no_begin() {
+void wifi_start() {
+  g_agent_ip.fromString(ROVER_AGENT_IP);
+  rover_wifi_begin(ROVER_HOSTNAME);
+  // Same transport registration as set_microros_wifi_transports(), without its
+  // unbounded wait for the link (sensors keep running while Wi-Fi joins).
   static struct micro_ros_agent_locator locator;
   locator.address = g_agent_ip;
   locator.port = ROVER_AGENT_PORT;
   rmw_uros_set_custom_transport(false, (void*)&locator, platformio_transport_open,
                                 platformio_transport_close, platformio_transport_write,
                                 platformio_transport_read);
+  Serial.printf("WiFi joining SSID=%s -> agent %s:%d\n", ROVER_WIFI_SSID, ROVER_AGENT_IP, ROVER_AGENT_PORT);
 }
 
-void wifi_start() {
-  g_agent_ip.fromString(ROVER_AGENT_IP);
-  diag_wifi_events();
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(ROVER_HOSTNAME);
-  rover_wifi_sta_common_setup(ROVER_WIFI_TXPOWER);
-  rover_wifi_roam_init(ROVER_WIFI_SSID, ROVER_WIFI_PASS);
-  rover_wifi_link_begin();   // link manager owns association + endless re-joins (wifi_roam.h)
-#if ROVER_WIFI_TXPOWER
-  WiFi.setTxPower((wifi_power_t)ROVER_WIFI_TXPOWER);
-#endif
-  Serial.printf("WiFi connecting SSID=%s ", ROVER_WIFI_SSID);
-  {
-    const uint32_t t0 = millis();
-    while (!rover_wifi_link_up() && (millis() - t0) < 20000UL) {
-      rover_wifi_roam_tick(millis());
-      delay(250);
-      Serial.print('.');
-    }
-    Serial.println();
-  }
-#if ROVER_WIFI_DIAG
-  {
-    wifi_ps_type_t ps; esp_wifi_get_ps(&ps);
-    int8_t txp = 0; esp_wifi_get_max_tx_power(&txp);
-    Serial.printf("[diag %lu] ps=%d txpower_q=%d (%.1f dBm)\n", (unsigned long)millis(),
-                  (int)ps, (int)txp, txp / 4.0f);
-  }
-#endif
-  if (WiFi.status() == WL_CONNECTED) {
-    uros_set_transport_no_begin();
-    uros_wifi_transport_ok = true;
-    Serial.printf("WiFi %s IP=%s -> agent %s:%d\n", ROVER_HOSTNAME,
-                  WiFi.localIP().toString().c_str(), ROVER_AGENT_IP, ROVER_AGENT_PORT);
-  } else {
-    Serial.println("WiFi not up in 20s — sensors keep running; micro-ROS waits for link");
-  }
-}
+// micro-ROS reconnection state machine from the official micro_ros_platformio
+// example (micro-ros_reconnection_example).
+#define EXECUTE_EVERY_N_MS(MS, X) \
+  do { \
+    static volatile int64_t init = -1; \
+    if (init == -1) { init = uxr_millis(); } \
+    if (uxr_millis() - init > MS) { X; init = uxr_millis(); } \
+  } while (0)
 
 void handle_ros_state() {
-  {
-    static uint32_t seen_epoch = 0;   // Wi-Fi re-joined: rebuild the session + UDP transport
-    const uint32_t ep = rover_wifi_link_epoch();
-    if (ep != seen_epoch) {
-      seen_epoch = ep;
-      if (ros_state == RosState::kConnected) {
-        Serial.printf("[diag %lu] Wi-Fi re-joined (epoch %lu): micro-ROS session re-init\n",
-                      (unsigned long)millis(), (unsigned long)ep);
-        ros_state = RosState::kDisconnect;
-      }
-    }
-    if (!rover_wifi_link_up() && ros_state == RosState::kWaitAgent) return;
-  }
-  {   // last resort: link up but no micro-ROS session for ROVER_UROS_NO_SESSION_RESTART_S (the agent is reachable but the state machine cannot recover): restart the board
-    const uint32_t n = millis();
-    if (ros_state == RosState::kConnected || !rover_wifi_link_up()) {
-      g_no_session_since_ms = 0;
-    } else if (g_no_session_since_ms == 0) {
-      g_no_session_since_ms = n ? n : 1;
-    } else if (ROVER_UROS_NO_SESSION_RESTART_S > 0 && g_agent_seen_ms != 0 && (n - g_agent_seen_ms) < 10000UL &&
-               (n - g_no_session_since_ms) > ROVER_UROS_NO_SESSION_RESTART_S * 1000UL) {
-      Serial.printf("[diag %lu] no micro-ROS session for %u s on a working link: restarting\n", (unsigned long)n,
-                    (unsigned)ROVER_UROS_NO_SESSION_RESTART_S);
-      delay(100);
-      ESP.restart();
-    }
-  }
   switch (ros_state) {
-    case RosState::kWaitAgent:
-      if ((int32_t)(millis() - g_connect_retry_ms) < 0) break;   // back off after a failed create
-      if (rmw_uros_ping_agent(100, 1) == RMW_RET_OK) {
-        g_agent_seen_ms = millis() ? millis() : 1;
-        ros_state = RosState::kConnect;
-      }
+    case RosState::WAITING_AGENT:
+      EXECUTE_EVERY_N_MS(500, ros_state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
+                                              ? RosState::AGENT_AVAILABLE
+                                              : RosState::WAITING_AGENT);
       break;
-    case RosState::kConnect:
+    case RosState::AGENT_AVAILABLE:
       if (create_entities()) {
         entities_ok = true;
-        ros_state = RosState::kConnected;
+        ros_state = RosState::AGENT_CONNECTED;
         g_had_agent_session = true;
-        g_ping_miss = 0;
         g_diag_up++;
         Serial.printf("[diag %lu] UROS_UP #%lu micro-ROS connected (lego_rover_tof)\n",
                       (unsigned long)millis(), (unsigned long)g_diag_up);
       } else {
         g_diag_create_fail++;
-        Serial.printf("[diag %lu] create_entities failed at line %d (#%lu) wifi=%d rssi=%d heap=%u: tearing down\n",
+        Serial.printf("[diag %lu] create_entities failed at line %d (#%lu) heap=%u\n",
                       (unsigned long)millis(), g_create_fail_line, (unsigned long)g_diag_create_fail,
-                      (int)WiFi.status(), WiFi.RSSI(), (unsigned)ESP.getFreeHeap());
-        destroy_entities();               // also the partial session (support_ok), never leaked
-        g_connect_retry_ms = millis() + 1000;
-        ros_state = RosState::kWaitAgent;
+                      (unsigned)ESP.getFreeHeap());
+        destroy_entities();
+        ros_state = RosState::WAITING_AGENT;
       }
       break;
-    case RosState::kConnected:
-      {
-        static uint32_t last_ping_ms = 0;
-        const uint32_t n = millis();
-        if ((n - last_ping_ms) >= 500) {   // ping 2 Hz instead of every loop
-          last_ping_ms = n;
-          const bool pong = (rmw_uros_ping_agent(ROVER_UROS_PING_MS, 1) == RMW_RET_OK);
-          rover_wifi_link_quality(pong);   // agent ping = link-health sample for link-quality roaming
-          if (!pong) {
-            g_ping_miss++;
-            g_diag_miss++;
-          } else {
-            g_ping_miss = 0;
-          }
-        }
-      }
-      if (g_ping_miss >= ROVER_UROS_PING_MISS) {
-        g_diag_lost++;
-        Serial.printf("[diag %lu] UROS_LOST #%lu after %u misses wifi=%d rssi=%d\n",
-                      (unsigned long)millis(), (unsigned long)g_diag_lost,
-                      (unsigned)g_ping_miss, (int)WiFi.status(), WiFi.RSSI());
-        g_ping_miss = 0;
-        rover_wifi_link_quality(false);   // session lost on an associated link
-        destroy_entities();
-        ros_state = RosState::kWaitAgent;
-      } else {
+    case RosState::AGENT_CONNECTED:
+      EXECUTE_EVERY_N_MS(200, ros_state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
+                                              ? RosState::AGENT_CONNECTED
+                                              : RosState::AGENT_DISCONNECTED);
+      if (ros_state == RosState::AGENT_CONNECTED) {
         rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
       }
       break;
-    case RosState::kDisconnect:
+    case RosState::AGENT_DISCONNECTED:
+      g_diag_lost++;
+      Serial.printf("[diag %lu] UROS_LOST #%lu wifi=%d rssi=%d\n", (unsigned long)millis(),
+                    (unsigned long)g_diag_lost, (int)WiFi.status(), WiFi.RSSI());
       destroy_entities();
-      ros_state = RosState::kWaitAgent;
+      ros_state = RosState::WAITING_AGENT;
       break;
   }
 }
@@ -1080,7 +960,7 @@ static void stamp_from_ms(uint32_t ms, int32_t& sec, uint32_t& nsec) {
 }
 
 void publish_sensors(uint32_t now) {
-  if (ros_state != RosState::kConnected || !entities_ok) {
+  if (ros_state != RosState::AGENT_CONNECTED || !entities_ok) {
     return;
   }
   int32_t sec;
@@ -1183,7 +1063,7 @@ void publish_sensors(uint32_t now) {
 // Best-effort publishes do not wait for a confirm, so the four slices cost a
 // few datagram writes, not the 50 ms reliable timeout the full scan could hit.
 void publish_lidar_scan(uint32_t now) {
-  if (ros_state != RosState::kConnected || !entities_ok) {
+  if (ros_state != RosState::AGENT_CONNECTED || !entities_ok) {
     return;
   }
   static stl19p::Scan scan;
@@ -1250,9 +1130,7 @@ void setup() {
   enable_ldo2();
   g_status_led.begin(PIN_PROS3_RGB_LED);
   log_antenna();
-#if ROVER_WIFI_FIRST
   wifi_start();
-#endif
 
   bus_l8.begin(L8_SDA, L8_SCL);
   bus_l8.setClock(L8_I2C_INIT_HZ);
@@ -1278,10 +1156,6 @@ void setup() {
 
   rover_lidar_begin();
 
-#if !ROVER_WIFI_FIRST
-  wifi_start();
-#endif
-
 #if defined(ENABLE_OTA)
   g_ota.beginConnected(ROVER_HOSTNAME);
 #endif
@@ -1295,28 +1169,16 @@ void loop() {
   poll_l8();
   poll_sides();
 
-  rover_wifi_roam_tick(now);
-
-  if (!uros_wifi_transport_ok && WiFi.status() == WL_CONNECTED) {
-    uros_set_transport_no_begin();
-    uros_wifi_transport_ok = true;
-    Serial.printf("WiFi late OK IP=%s -> agent %s:%d\n",
-                  WiFi.localIP().toString().c_str(), ROVER_AGENT_IP, ROVER_AGENT_PORT);
-  }
-
-  if (uros_wifi_transport_ok) {
-    handle_ros_state();
-  }
+  handle_ros_state();
 
   {
     Pros3StatusLedInput led_in;
     led_in.wifi_connected = (WiFi.status() == WL_CONNECTED);
-    led_in.uros_transport = uros_wifi_transport_ok;
     led_in.agent_connected =
-        (ros_state == RosState::kConnected && entities_ok);
+        (ros_state == RosState::AGENT_CONNECTED && entities_ok);
     led_in.agent_reconnecting =
-        (ros_state == RosState::kConnect || ros_state == RosState::kDisconnect ||
-         (ros_state == RosState::kWaitAgent && g_had_agent_session));
+        (ros_state == RosState::AGENT_AVAILABLE || ros_state == RosState::AGENT_DISCONNECTED ||
+         (ros_state == RosState::WAITING_AGENT && g_had_agent_session));
     g_status_led.set_input(led_in);
     g_status_led.tick(now);
   }
@@ -1346,31 +1208,20 @@ void loop() {
 
   if ((now - last_hb_ms) >= 2000) {
     last_hb_ms = now;
-    const char* st = (ros_state == RosState::kConnected) ? "up"
-                     : (ros_state == RosState::kWaitAgent) ? "wait"
+    const char* st = (ros_state == RosState::AGENT_CONNECTED) ? "up"
+                     : (ros_state == RosState::WAITING_AGENT) ? "wait"
                                                            : "link";
-    if (ros_state == RosState::kConnected && entities_ok) {
+    if (ros_state == RosState::AGENT_CONNECTED && entities_ok) {
       int8_t txq = 0;
       esp_wifi_get_max_tx_power(&txq);
       tof_wifi_data[0] = (WiFi.status() == WL_CONNECTED) ? (float)WiFi.RSSI() : -127.0f;
       tof_wifi_data[1] = (float)g_ant_readback;
       tof_wifi_data[2] = (float)WiFi.channel();
-      tof_wifi_data[3] = (float)g_diag_disc;
+      tof_wifi_data[3] = (float)rover_wifi_disconnect_count();
       tof_wifi_data[4] = (float)g_diag_up;
       tof_wifi_data[5] = (float)g_diag_lost;
       tof_wifi_data[6] = txq / 4.0f;
       tof_wifi_data[7] = (float)rover_wifi_bssid_last_octet();
-      tof_wifi_data[8] = (float)rover_wifi_roam_count();
-      tof_wifi_data[9] = (float)rover_wifi_qroam_count();
-      tof_wifi_data[10] = (float)rover_wifi_qscan_count();
-      tof_wifi_data[11] = (float)rover_wifi_link_bad_samples();
-      {
-        const char w = rover_wifi_last_roam_why();
-        tof_wifi_data[12] = w == 'R' ? 1.0f : (w == 'Q' ? 2.0f : (w == 'P' ? 3.0f : 0.0f));
-        tof_wifi_data[13] = (float)rover_wifi_last_roam_from();
-        const uint32_t a = rover_wifi_last_roam_age_s();
-        tof_wifi_data[14] = a == 0xFFFFFFFFu ? -1.0f : (float)a;
-      }
       RCSOFTCHECK(rcl_publish(&tof_wifi_pub, &tof_wifi_msg, NULL));
     }
     Serial.printf("hb [%s] l8=%s front=%.2f sideL=%.2f sideR=%.2f rearL=%.2f rearC=%.2f rearR=%.2f "
@@ -1387,19 +1238,11 @@ void loop() {
                   static_cast<unsigned long>(rover_lidar_overflows()),
                   static_cast<unsigned long>(rover_lidar_scans()),
                   static_cast<unsigned long>(rover_lidar_open_points()));
-#if ROVER_WIFI_DIAG
-    if (WiFi.status() == WL_CONNECTED) {
-      const int r = WiFi.RSSI();
-      if (r < g_rssi_min) g_rssi_min = r;
-      if (r > g_rssi_max) g_rssi_max = r;
-    }
-    Serial.printf("[diag %lu] wifi=%d rssi=%d (min %d max %d) disc=%lu last_reason=%u "
-                  "uros_up=%lu lost=%lu ping_miss=%lu heap=%u\n",
-                  (unsigned long)now, (int)WiFi.status(), WiFi.RSSI(), g_rssi_min,
-                  g_rssi_max, (unsigned long)g_diag_disc, (unsigned)g_diag_last_reason,
-                  (unsigned long)g_diag_up, (unsigned long)g_diag_lost,
-                  (unsigned long)g_diag_miss, (unsigned)ESP.getFreeHeap());
-#endif
+    Serial.printf("[diag %lu] wifi=%d rssi=%d bssid=%02X ch=%d disc=%lu last_reason=%u uros_up=%lu lost=%lu heap=%u\n",
+                  (unsigned long)now, (int)WiFi.status(), WiFi.RSSI(), rover_wifi_bssid_last_octet(),
+                  (int)WiFi.channel(), (unsigned long)rover_wifi_disconnect_count(),
+                  (unsigned)rover_wifi_last_disconnect_reason(), (unsigned long)g_diag_up,
+                  (unsigned long)g_diag_lost, (unsigned)ESP.getFreeHeap());
   }
 
   delay(5);
