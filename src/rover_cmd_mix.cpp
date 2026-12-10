@@ -105,15 +105,33 @@ bool rover_cmd_mix_twist(float lin, float ang, float yaw_rate, float dt, bool so
 #endif
   constexpr float STEER_DEAD = ROVER_STEER_DEAD;
 
+  // In-place spin command (fraction of the usable band; 0 = PWM floor, 1 = full power).
+#ifndef ROVER_SPIN_REQ
+#define ROVER_SPIN_REQ 0.06f   // |angular| at or above this with no forward command = spin request
+#endif
+#ifndef ROVER_SPIN_MIN
+#define ROVER_SPIN_MIN 0.18f
+#endif
+#ifndef ROVER_SPIN_MAX
+#define ROVER_SPIN_MAX 0.30f
+#endif
+
   // cmd_vel: linear.x cruise, angular.z turn (CMD_VEL_CROSS_FIX=0). MOTOR_INVERT_* in SmoothDrive::_apply only.
   if (fabsf(turn) < STEER_DEAD) {
     l = v + trim_out;
     r = v - trim_out;
-  } else if (fabsf(v) < 0.04f && fabsf(turn) >= STEER_DEAD) {
-    const float spin = fminf(fabsf(turn), 0.10f);
+  } else if (fabsf(v) < 0.04f && fabsf(turn) >= ROVER_SPIN_REQ) {
+    // In-place rotation: both wheels at the same magnitude, opposite directions. The magnitude is
+    // held inside [ROVER_SPIN_MIN, ROVER_SPIN_MAX] of the usable band so both wheels clear the
+    // stall point on any floor (a smaller spin lets one wheel stop and the body pivots on it).
+    const float spin = fminf(fmaxf(fabsf(turn), ROVER_SPIN_MIN), ROVER_SPIN_MAX);
     turn = (turn > 0.0f) ? spin : -spin;
     l = -turn;
     r = turn;
+  } else if (fabsf(v) < 0.04f) {
+    // Below the spin request level and no forward command: no motion.
+    l = 0.0f;
+    r = 0.0f;
   } else {
     float max_turn = fminf(0.06f, fabsf(v) * 0.45f);
     if (max_turn < 0.012f) {

@@ -76,3 +76,7 @@ Spoken time-of-day greeting is streamed from the NUC to the AI cam (`GET /play?u
 
 - `../lego-rover-ros2/ROVER_BEHAVIOR.md` — explore behaviour
 - `../c3-mini-bot/docs/SWARM.md` — fleet IR protocol
+
+## In-place rotation
+
+A twist with no forward command and |angular| >= 0.06 spins in place: left and right wheels get equal magnitude, opposite sign. The magnitude is clamped to 18-30% of the usable band (0% = PWM floor) so both wheels clear the stall point on any floor. Below 0.06 with no forward command the wheels stay stopped.
