@@ -910,7 +910,7 @@ void wifi_start() {
 // packet loss are common here; the XRCE reliable streams ride them out, while a teardown and
 // re-create costs 5-16 s without sensor data and knocks the other boards on the shared agent.
 #ifndef ROVER_UROS_LOST_AFTER_MS
-#define ROVER_UROS_LOST_AFTER_MS 3000
+#define ROVER_UROS_LOST_AFTER_MS 8000
 #endif
 #define EXECUTE_EVERY_N_MS(MS, X) \
   do { \

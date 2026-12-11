@@ -483,11 +483,11 @@ static bool support_ok = false;
 #endif
 // Connected-state ping (one 100 ms attempt every 200 ms): the session only counts as
 // lost after the agent has gone unanswered for this long. Wi-Fi delays of 0.5-2.7 s
-// (ICMP RTT to this board, no packet loss) are common; the XRCE reliable streams ride
+// (ICMP RTT up to 6.9 s with bursts of loss on all three boards at once) happen; the XRCE reliable streams ride
 // them out, whereas tearing the session down and re-creating it costs 5-16 s of blind
 // driving and, on the shared agent, knocks out the other boards too.
 #ifndef ROVER_UROS_LOST_AFTER_MS
-#define ROVER_UROS_LOST_AFTER_MS 3000
+#define ROVER_UROS_LOST_AFTER_MS 8000
 #endif
 // Reliable /imu/data publish runs the session until the agent ACKs (default up to
 // 1000 ms) while holding uros_mu. Keep that short; unacked samples are still
