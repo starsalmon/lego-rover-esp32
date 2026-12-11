@@ -905,10 +905,12 @@ void wifi_start() {
 
 // micro-ROS reconnection state machine from the official micro_ros_platformio
 // example (micro-ros_reconnection_example).
-// Connected-state ping: up to this many 100 ms attempts before the session counts as
-// lost (the agent is shared with the drive board and stalls while creating its entities).
-#ifndef ROVER_UROS_PING_ATTEMPTS
-#define ROVER_UROS_PING_ATTEMPTS 5
+// Connected-state ping (one 100 ms attempt every 200 ms): the session only counts as lost
+// after the agent has gone unanswered for this long. Wi-Fi delays of 0.5-2.7 s without any
+// packet loss are common here; the XRCE reliable streams ride them out, while a teardown and
+// re-create costs 5-16 s without sensor data and knocks the other boards on the shared agent.
+#ifndef ROVER_UROS_LOST_AFTER_MS
+#define ROVER_UROS_LOST_AFTER_MS 3000
 #endif
 #define EXECUTE_EVERY_N_MS(MS, X) \
   do { \
@@ -916,6 +918,21 @@ void wifi_start() {
     if (init == -1) { init = uxr_millis(); } \
     if (uxr_millis() - init > MS) { X; init = uxr_millis(); } \
   } while (0)
+
+static bool agent_link_alive() {
+  static uint32_t silent_since_ms = 0;
+  if (RMW_RET_OK == rmw_uros_ping_agent(100, 1)) {
+    silent_since_ms = 0;
+    return true;
+  }
+  const uint32_t now = millis();
+  if (silent_since_ms == 0) silent_since_ms = now ? now : 1;
+  if (now - silent_since_ms >= ROVER_UROS_LOST_AFTER_MS) {
+    silent_since_ms = 0;
+    return false;
+  }
+  return true;
+}
 
 void handle_ros_state() {
   switch (ros_state) {
@@ -942,9 +959,8 @@ void handle_ros_state() {
       }
       break;
     case RosState::AGENT_CONNECTED:
-      EXECUTE_EVERY_N_MS(200, ros_state = (RMW_RET_OK == rmw_uros_ping_agent(100, ROVER_UROS_PING_ATTEMPTS))
-                                              ? RosState::AGENT_CONNECTED
-                                              : RosState::AGENT_DISCONNECTED);
+      EXECUTE_EVERY_N_MS(200, ros_state = agent_link_alive() ? RosState::AGENT_CONNECTED
+                                                              : RosState::AGENT_DISCONNECTED);
       if (ros_state == RosState::AGENT_CONNECTED) {
         rclc_executor_spin_some(&executor, RCL_MS_TO_NS(5));
       }
